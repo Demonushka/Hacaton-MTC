@@ -10,7 +10,7 @@ from pathlib import Path
 from config import AppMode, Settings
 from documents import chunk_documents, find_knowledge_base, load_knowledge_documents
 from errors import ConfigurationError, VectorStoreError
-from retrieval import Retriever
+from retrieval import expand_query, filename_tokens, Retriever, transliterate
 from vector_store import (
     LocalVectorStore,
     parse_count,
@@ -111,6 +111,57 @@ class LocalIndexTests(unittest.TestCase):
         self.assertEqual(retriever.retrieve("солнечные панели"), [])
 
 
+class AbbreviationQueryTests(unittest.TestCase):
+    def test_cyrillic_abbreviation_matches_filename_token(self) -> None:
+        catalog = {
+            "20-products/22-askue.md": "Облачная платформа учёта электроэнергии",
+            "20-products/21-orem.md": "Выход на оптовый рынок электроэнергии под ключ",
+            "20-products/23-solar.md": "Солнечные электростанции под ключ",
+        }
+        askue = expand_query("Что такое АСКУЭ?", catalog)
+        orem = expand_query("что такое орэм", catalog)
+        plain = expand_query("Как работает солнечная электростанция?", catalog)
+
+        self.assertEqual(transliterate("АСКУЭ"), "askue")
+        self.assertEqual(transliterate("ОРЭМ"), "orem")
+        self.assertIn("askue", filename_tokens("20-products/22-askue.md"))
+        self.assertIn("Облачная платформа учёта электроэнергии", askue)
+        self.assertIn("Выход на оптовый рынок", orem)
+        self.assertEqual(plain, "Как работает солнечная электростанция?")
+        self.assertNotIn("Солнечные", plain)
+
+    def test_filename_abbreviation_promotes_profile_document(self) -> None:
+        embedder = _AbbreviationEmbedder()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "knowledge-base.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr(
+                    "20-products/22-askue.md",
+                    "# Облачная платформа учёта электроэнергии\n\nПлатформа собирает показания.",
+                )
+                archive.writestr(
+                    "10-energy/11-price-categories.md",
+                    "# Категории\n\nДля шестой категории нужен учёт АСКУЭ.",
+                )
+            store = LocalVectorStore()
+            retriever = Retriever(_settings(root), store=store, llm=embedder)
+            retriever.index_knowledge_base(path)
+            hits = retriever.retrieve("Что такое АСКУЭ?")
+            retriever.retrieve("Как работают тарифы")
+
+        self.assertEqual(
+            store.titles()["20-products/22-askue.md"],
+            "Облачная платформа учёта электроэнергии",
+        )
+        self.assertTrue(hits)
+        self.assertTrue(hits[0].document.endswith("22-askue.md"))
+        self.assertGreaterEqual(hits[0].score or 0, hits[-1].score or 0)
+        self.assertTrue(any(hit.document.endswith("11-price-categories.md") for hit in hits))
+        self.assertTrue(any("Облачная платформа учёта электроэнергии" in text for text in embedder.inputs))
+        self.assertIn("Как работают тарифы", embedder.inputs)
+
+
 class QdrantParserTests(unittest.TestCase):
     def test_known_payloads_parse(self) -> None:
         self.assertEqual(parse_vector_size({"result": {"config": {"params": {"vectors": {"size": 1024}}}}}), 1024)
@@ -157,6 +208,26 @@ class RealArchiveTests(unittest.TestCase):
         self.assertTrue(all(chunk.category for chunk in chunks))
 
 
+class _AbbreviationEmbedder:
+    def __init__(self) -> None:
+        self.inputs: list[str] = []
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for text in texts:
+            self.inputs.append(text)
+            if "Облачная платформа" in text:
+                vectors.append([0.0, 1.0, 0.1])
+            elif "АСКУЭ" in text:
+                vectors.append([1.0, 0.0, 0.1])
+            else:
+                vectors.append([0.0, 0.0, 1.0])
+        return vectors
+
+    def close(self) -> None:
+        return None
+
+
 class _DownStore:
     def count(self) -> int:
         raise VectorStoreError("нет соединения", unavailable=True)
@@ -173,7 +244,9 @@ def _settings(root: Path) -> Settings:
         sqlite_path=root / "energytool.db",
         llm_base_url="http://127.0.0.1:9/v1",
         llm_api_key="test",
+        embedding_base_url="http://127.0.0.1:9/v1",
         embedder_api_key="",
+        reranker_base_url="",
         reranker_api_key="",
         llm_model="unused",
         embedding_model="bge-m3",

@@ -8,8 +8,9 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from config import Settings
 from documents import TextChunk, chunk_documents, load_knowledge_documents
@@ -20,6 +21,42 @@ from vector_store import IndexPoint, VectorStore, build_vector_store
 logger = logging.getLogger(__name__)
 
 EMBED_BATCH = 8
+_CYRILLIC_WORD = re.compile(r"[А-Яа-яЁё]{3,16}")
+_TRANSLIT = {
+    "а": "a",
+    "б": "b",
+    "в": "v",
+    "г": "g",
+    "д": "d",
+    "е": "e",
+    "ё": "e",
+    "ж": "zh",
+    "з": "z",
+    "и": "i",
+    "й": "y",
+    "к": "k",
+    "л": "l",
+    "м": "m",
+    "н": "n",
+    "о": "o",
+    "п": "p",
+    "р": "r",
+    "с": "s",
+    "т": "t",
+    "у": "u",
+    "ф": "f",
+    "х": "h",
+    "ц": "ts",
+    "ч": "ch",
+    "ш": "sh",
+    "щ": "sch",
+    "ъ": "",
+    "ы": "y",
+    "ь": "",
+    "э": "e",
+    "ю": "yu",
+    "я": "ya",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +106,10 @@ class Retriever:
         try:
             if self._store.count() == 0:
                 return []
-            vector = self._embed([cleaned])[0]
+            # Аббревиатура вроде «АСКУЭ» часто есть только в имени файла,
+            # а не в тексте. Название такого документа добавляется к запросу,
+            # и дальше работает тот же векторный поиск.
+            vector = self._embed([expand_query(cleaned, self._store.titles())])[0]
             hits = self._store.search(vector, self._settings.top_k)
         except VectorStoreError as exc:
             if exc.unavailable:
@@ -149,6 +189,55 @@ class Retriever:
         if len(vectors) != len(texts):
             raise LLMError("Сервис эмбеддингов вернул не все векторы")
         return vectors
+
+
+def expand_query(query: str, catalog: dict[str, str]) -> str:
+    """Добавить названия документов, на которые указывает аббревиатура запроса.
+
+    Сопоставление идёт через транслит слова и токен имени файла:
+    «АСКУЭ» -> askue -> 22-askue.md. Обычные слова в имена файлов не попадают,
+    поэтому запрос без такой аббревиатуры не меняется. Каталог — это
+    путь документа к его заголовку, без текста фрагментов.
+    """
+    titles = _matching_titles(query, catalog)
+    if not titles:
+        return query
+    return query + "\n" + "\n".join(titles)
+
+
+def _matching_titles(query: str, catalog: dict[str, str]) -> list[str]:
+    wanted = {transliterate(token) for token in _CYRILLIC_WORD.findall(query)}
+    wanted = {token for token in wanted if len(token) >= 3}
+    if not wanted:
+        return []
+    titles: list[str] = []
+    seen: set[str] = set()
+    for document in sorted(catalog):
+        if filename_tokens(document).isdisjoint(wanted):
+            continue
+        title = catalog[document].strip()
+        if not title or title in seen:
+            continue
+        seen.add(title)
+        titles.append(title)
+        if len(titles) == 3:
+            break
+    return titles
+
+
+def filename_tokens(document: str) -> set[str]:
+    """Латинские части имени файла без номера раздела."""
+    stem = PurePosixPath(document).stem.lower()
+    return {
+        part
+        for part in re.split(r"[^a-z0-9]+", stem)
+        if len(part) >= 3 and not part.isdigit()
+    }
+
+
+def transliterate(token: str) -> str:
+    """Грубая латиница для сопоставления с именем файла, не для показа пользователю."""
+    return "".join(_TRANSLIT.get(char, "") for char in token.lower())
 
 
 def _embed_batch(llm: LLMClient, texts: list[str]) -> list[list[float]]:

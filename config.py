@@ -39,7 +39,9 @@ class Settings:
     sqlite_path: Path
     llm_base_url: str
     llm_api_key: str
+    embedding_base_url: str
     embedder_api_key: str
+    reranker_base_url: str
     reranker_api_key: str
     llm_model: str
     embedding_model: str
@@ -79,19 +81,30 @@ def load_settings(*, dotenv: bool | None = None) -> Settings:
     llm_base_url = _env("LLM_BASE_URL", "OPENAI_BASE_URL", "BASE_URL")
     llm_model = _env("LLM_MODEL", "GEN_MODEL", "OPENAI_MODEL")
     llm_api_key = _env("LLM_API_KEY", "OPENAI_API_KEY")
+    embedding_base_url = _env("EMBEDDING_BASE_URL")
+    embedder_api_key = _env("EMBEDDER_API_KEY", "EMBEDDING_API_KEY")
+    reranker_base_url = _env("RERANKER_BASE_URL")
     vector_store = _env("VECTOR_STORE")
 
     if development:
         # Ключ «ollama» не секрет: локальный сервер его не проверяет,
         # а клиенту OpenAI-совместимого API заголовок нужен.
+        # Адрес генерации не копируется в эмбеддинги: облачная модель
+        # не должна уводить BGE-M3 с локальной Ollama.
         llm_base_url = llm_base_url or "http://127.0.0.1:11434/v1"
         llm_model = llm_model or "qwen3:4b"
         llm_api_key = llm_api_key or "ollama"
+        embedding_base_url = embedding_base_url or "http://127.0.0.1:11434/v1"
+        embedder_api_key = embedder_api_key or "ollama"
         vector_store = vector_store or "qdrant"
         embedding_model = _env("EMB_MODEL", default="bge-m3")
     else:
+        # Платформа отдаёт один прокси. Отдельный адрес эмбеддингов
+        # и реранкера используется, только если его передали явно.
         vector_store = vector_store or "local"
         embedding_model = _env("EMB_MODEL")
+        embedding_base_url = embedding_base_url or llm_base_url
+        reranker_base_url = reranker_base_url or llm_base_url
 
     if vector_store not in {"local", "qdrant"}:
         logger.warning(
@@ -106,7 +119,9 @@ def load_settings(*, dotenv: bool | None = None) -> Settings:
         sqlite_path=Path(_env("SQLITE_PATH", default="data/energytool.db")),
         llm_base_url=llm_base_url.rstrip("/"),
         llm_api_key=llm_api_key,
-        embedder_api_key=_env("EMBEDDER_API_KEY"),
+        embedding_base_url=embedding_base_url.rstrip("/"),
+        embedder_api_key=embedder_api_key,
+        reranker_base_url=reranker_base_url.rstrip("/"),
         reranker_api_key=_env("RERANKER_API_KEY"),
         llm_model=llm_model,
         embedding_model=embedding_model,

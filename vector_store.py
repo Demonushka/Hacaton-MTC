@@ -83,6 +83,9 @@ class VectorStore(Protocol):
     def delete_except(self, keep_ids: set[str]) -> None:
         """Удалить фрагменты, которых больше нет в новом индексе."""
 
+    def titles(self) -> dict[str, str]:
+        """Путь документа -> заголовок. Нужен, чтобы раскрыть аббревиатуру запроса."""
+
 
 class LocalVectorStore:
     """Индекс в памяти. Файл в DATA_DIR необязателен и нужен между запусками."""
@@ -149,6 +152,12 @@ class LocalVectorStore:
             self._dimension = None
         self._save()
 
+    def titles(self) -> dict[str, str]:
+        found: dict[str, str] = {}
+        for point in self._points.values():
+            found.setdefault(point.document, point.title)
+        return found
+
     def _load(self, path: Path) -> None:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -196,6 +205,7 @@ class QdrantVectorStore:
         self.collection = collection
         self._timeout = timeout_seconds
         self._client: httpx.Client | None = None
+        self._titles: dict[str, str] | None = None
 
     def close(self) -> None:
         if self._client is not None:
@@ -265,10 +275,12 @@ class QdrantVectorStore:
             )
 
     def reset(self, dimension: int) -> None:
+        self._titles = None
         self._raw("DELETE", f"/collections/{quote(self.collection)}")
         self._create(dimension)
 
     def upsert(self, points: list[IndexPoint]) -> None:
+        self._titles = None
         for start in range(0, len(points), 64):
             batch = points[start : start + 64]
             self._request(
@@ -279,6 +291,7 @@ class QdrantVectorStore:
             )
 
     def delete_except(self, keep_ids: set[str]) -> None:
+        self._titles = None
         if self.vector_size() is None:
             return
         stale: list[str] = []
@@ -311,7 +324,42 @@ class QdrantVectorStore:
                 params={"wait": "true"},
             )
 
+    def titles(self) -> dict[str, str]:
+        if self._titles is not None:
+            return dict(self._titles)
+        if self.vector_size() is None:
+            return {}
+        found: dict[str, str] = {}
+        offset: Any = None
+        while True:
+            payload: dict[str, Any] = {"limit": 256, "with_payload": True, "with_vector": False}
+            if offset is not None:
+                payload["offset"] = offset
+            body = self._request(
+                "POST",
+                f"/collections/{quote(self.collection)}/points/scroll",
+                payload,
+            )
+            result = body.get("result")
+            if not isinstance(result, dict) or not isinstance(result.get("points"), list):
+                raise VectorStoreError("Неизвестный формат прокрутки Qdrant")
+            for item in result["points"]:
+                point_payload = item.get("payload") if isinstance(item, dict) else None
+                if not isinstance(point_payload, dict):
+                    continue
+                document = point_payload.get("document")
+                if not isinstance(document, str) or document in found:
+                    continue
+                title = point_payload.get("title")
+                found[document] = title if isinstance(title, str) else ""
+            offset = result.get("next_page_offset")
+            if offset is None:
+                break
+        self._titles = found
+        return dict(found)
+
     def _create(self, dimension: int) -> None:
+        self._titles = None
         self._request(
             "PUT",
             f"/collections/{quote(self.collection)}",

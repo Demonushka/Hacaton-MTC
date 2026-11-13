@@ -1,13 +1,13 @@
-"""Клиент языковой модели с интерфейсом, не привязанным к Ollama.
+"""Клиент языковой модели с интерфейсом, не привязанным к поставщику.
 
-И локальная Ollama, и прокси платформы говорят на OpenAI-совместимом HTTP:
+Генерация, эмбеддинги и реранкер говорят на OpenAI-совместимом HTTP,
+но ходят на свои адреса:
 
-- POST /chat/completions
-- POST /embeddings
-- POST /rerank
+- POST {LLM_BASE_URL}/chat/completions
+- POST {EMBEDDING_BASE_URL}/embeddings
+- POST {RERANKER_BASE_URL}/rerank
 
-Другой поставщик подключается сменой адреса и модели в окружении.
-Бизнес-логика вызывает только этот класс.
+Имя модели и ключ тоже задаются окружением. Бизнес-логика вызывает только этот класс.
 """
 
 from __future__ import annotations
@@ -37,14 +37,24 @@ class LLMClient:
 
     def complete(self, messages: list[dict[str, str]]) -> str:
         """Получить текст ответа модели. Пустой ответ считается ошибкой."""
-        self._require(self._settings.llm_model, self._settings.llm_api_key, "генерации")
+        self._require(
+            self._settings.llm_base_url,
+            self._settings.llm_model,
+            self._settings.llm_api_key,
+            "генерации",
+        )
         payload = build_chat_payload(
             model=self._settings.llm_model,
             messages=messages,
             temperature=self._settings.temperature,
             max_tokens=self._settings.max_tokens,
         )
-        body = self._post("/chat/completions", payload, self._settings.llm_api_key)
+        body = self._post(
+            self._settings.llm_base_url,
+            "/chat/completions",
+            payload,
+            self._settings.llm_api_key,
+        )
         answer = parse_message_content(body)
         if not answer:
             raise LLMError("Модель вернула пустой ответ")
@@ -55,8 +65,14 @@ class LLMClient:
         if not texts:
             return []
         key = self._settings.embedder_api_key or self._settings.llm_api_key
-        self._require(self._settings.embedding_model, key, "эмбеддингов")
+        self._require(
+            self._settings.embedding_base_url,
+            self._settings.embedding_model,
+            key,
+            "эмбеддингов",
+        )
         body = self._post(
+            self._settings.embedding_base_url,
             "/embeddings",
             {"model": self._settings.embedding_model, "input": texts},
             key,
@@ -68,12 +84,19 @@ class LLMClient:
 
         Вызов необязателен для решения. Если модель реранкера не задана,
         метод сообщает об этом и не подставляет имя модели сам.
+        Адрес берётся из настроек реранкера, а не из адреса генерации.
         """
         if not documents:
             return []
         key = self._settings.reranker_api_key or self._settings.llm_api_key
-        self._require(self._settings.reranker_model, key, "реранжирования")
+        self._require(
+            self._settings.reranker_base_url,
+            self._settings.reranker_model,
+            key,
+            "реранжирования",
+        )
         body = self._post(
+            self._settings.reranker_base_url,
             "/rerank",
             {
                 "model": self._settings.reranker_model,
@@ -85,16 +108,16 @@ class LLMClient:
         )
         return parse_rerank_indices(body)
 
-    def _require(self, model: str, api_key: str, purpose: str) -> None:
-        if not self._settings.llm_base_url:
+    def _require(self, base_url: str, model: str, api_key: str, purpose: str) -> None:
+        if not base_url:
             raise ConfigurationError(f"Не задан адрес API для {purpose}")
         if not model:
             raise ConfigurationError(f"Не задана модель для {purpose}")
         if not api_key:
             raise ConfigurationError(f"Не задан ключ API для {purpose}")
 
-    def _post(self, path: str, payload: dict[str, Any], api_key: str) -> dict[str, Any]:
-        url = f"{self._settings.llm_base_url}{path}"
+    def _post(self, base_url: str, path: str, payload: dict[str, Any], api_key: str) -> dict[str, Any]:
+        url = f"{base_url.rstrip('/')}{path}"
         headers = {"Authorization": f"Bearer {api_key}"}
         delay_seconds = 0.5
         last_status: int | None = None

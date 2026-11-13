@@ -14,7 +14,9 @@ services:
       LLM_BASE_URL: http://ollama:11434/v1
       LLM_API_KEY: ollama
       LLM_MODEL: qwen3:4b
+      EMBEDDING_BASE_URL: http://ollama:11434/v1
       EMB_MODEL: bge-m3
+      EMBEDDER_API_KEY: ollama
       VECTOR_STORE: qdrant
       QDRANT_URL: http://qdrant:6333
       QDRANT_COLLECTION: energytool

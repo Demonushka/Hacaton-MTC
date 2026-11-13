@@ -15,12 +15,14 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from config import AppMode, get_settings, load_settings  # noqa: E402
+from config import AppMode, Settings, get_settings, load_settings  # noqa: E402
+from consultant import NOT_READY_ANSWER, Consultant  # noqa: E402
 from dialog import latest_user_text, parse_question  # noqa: E402
 from dialog_history import DialogHistory  # noqa: E402
 from documents import load_knowledge_documents  # noqa: E402
 from leads import LeadStore, build_manager_summary  # noqa: E402
-from llm_client import parse_embeddings, parse_message_content, parse_rerank_indices  # noqa: E402
+from llm_client import LLMClient, parse_embeddings, parse_message_content, parse_rerank_indices  # noqa: E402
+from retrieval import RetrievedChunk  # noqa: E402
 from prompts import build_messages  # noqa: E402
 from solution import build_rows, main, read_questions, write_submission  # noqa: E402
 
@@ -37,6 +39,8 @@ class SettingsTests(unittest.TestCase):
 
         self.assertEqual(settings.mode, AppMode.SUBMISSION)
         self.assertEqual(settings.llm_base_url, "")
+        self.assertEqual(settings.embedding_base_url, "")
+        self.assertEqual(settings.reranker_base_url, "")
         self.assertEqual(settings.llm_model, "")
         self.assertEqual(settings.vector_store, "local")
         self.assertFalse(settings.llm_configured)
@@ -72,8 +76,77 @@ class SettingsTests(unittest.TestCase):
             settings = load_settings(dotenv=False)
 
         self.assertEqual(settings.llm_base_url, "http://127.0.0.1:11434/v1")
+        self.assertEqual(settings.embedding_base_url, "http://127.0.0.1:11434/v1")
+        self.assertEqual(settings.embedding_model, "bge-m3")
+        self.assertEqual(settings.embedder_api_key, "ollama")
         self.assertEqual(settings.llm_model, "qwen3:4b")
         self.assertEqual(settings.vector_store, "qdrant")
+        self.assertEqual(settings.reranker_base_url, "")
+        self.assertEqual(settings.reranker_model, "")
+
+    def test_generative_url_does_not_move_embeddings(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "APP_ENV": "development",
+                "LLM_BASE_URL": "https://api.groq.com/openai/v1",
+                "LLM_MODEL": "cloud-model",
+                "LLM_API_KEY": "cloud-key",
+            },
+            clear=True,
+        ):
+            settings = load_settings(dotenv=False)
+
+        self.assertEqual(settings.llm_base_url, "https://api.groq.com/openai/v1")
+        self.assertEqual(settings.llm_model, "cloud-model")
+        self.assertEqual(settings.llm_api_key, "cloud-key")
+        self.assertEqual(settings.embedding_base_url, "http://127.0.0.1:11434/v1")
+        self.assertEqual(settings.embedding_model, "bge-m3")
+        self.assertEqual(settings.embedder_api_key, "ollama")
+        self.assertEqual(settings.vector_store, "qdrant")
+        self.assertEqual(settings.qdrant_url, "http://127.0.0.1:6333")
+        self.assertEqual(settings.reranker_model, "")
+        self.assertEqual(settings.reranker_base_url, "")
+
+    def test_submission_embeddings_use_platform_proxy_until_split(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "APP_ENV": "submission",
+                "LLM_BASE_URL": "http://platform.internal/v1",
+                "LLM_MODEL": "qwen",
+                "LLM_API_KEY": "token",
+                "EMB_MODEL": "baai/bge-m3",
+            },
+            clear=True,
+        ):
+            settings = load_settings(dotenv=False)
+
+        self.assertEqual(settings.embedding_base_url, "http://platform.internal/v1")
+        self.assertEqual(settings.embedding_model, "baai/bge-m3")
+        self.assertEqual(settings.embedder_api_key, "")
+        self.assertEqual(settings.reranker_base_url, "http://platform.internal/v1")
+
+    def test_explicit_embedding_url_stays_separate_in_submission(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "APP_ENV": "submission",
+                "LLM_BASE_URL": "http://platform.internal/v1",
+                "EMBEDDING_BASE_URL": "http://embed.internal/v1",
+                "EMBEDDER_API_KEY": "embed-token",
+                "RERANKER_BASE_URL": "http://rerank.internal/v1",
+                "RERANKER_MODEL": "reranker",
+            },
+            clear=True,
+        ):
+            settings = load_settings(dotenv=False)
+
+        self.assertEqual(settings.llm_base_url, "http://platform.internal/v1")
+        self.assertEqual(settings.embedding_base_url, "http://embed.internal/v1")
+        self.assertEqual(settings.embedder_api_key, "embed-token")
+        self.assertEqual(settings.reranker_base_url, "http://rerank.internal/v1")
+        self.assertEqual(settings.reranker_model, "reranker")
 
 
 class DialogTests(unittest.TestCase):
@@ -221,6 +294,166 @@ class LlmParserTests(unittest.TestCase):
             ]
         }
         self.assertEqual(parse_message_content(payload), "Первая\nвторая")
+
+
+class GenerationTests(unittest.TestCase):
+    def test_unconfigured_model_keeps_the_honest_placeholder(self) -> None:
+        retriever = _RecordingRetriever()
+        llm = _RecordingLLM()
+        consultant = Consultant(_generation_settings(configured=False), retriever=retriever, llm=llm)
+        result = consultant.answer("Что такое АСКУЭ?")
+
+        self.assertEqual(result.answer, NOT_READY_ANSWER)
+        self.assertEqual(retriever.queries, ["Что такое АСКУЭ?"])
+        self.assertIsNone(llm.messages)
+
+    def test_answer_uses_fragments_and_dialog_history(self) -> None:
+        retriever = _RecordingRetriever()
+        llm = _RecordingLLM()
+        consultant = Consultant(_generation_settings(configured=True), retriever=retriever, llm=llm)
+        question = "\n".join(
+            [
+                "Пользователь: Нужен учёт электроэнергии.",
+                "Ассистент: Для какого объекта?",
+                "Пользователь: Для сетевой компании.",
+            ]
+        )
+        result = consultant.answer(question)
+
+        self.assertEqual(retriever.queries, ["Для сетевой компании."])
+        self.assertEqual(result.answer, "Платформа собирает показания в облаке МТС.")
+        self.assertEqual(result.sources[0].document, "20-products/22-askue.md")
+        content = llm.messages[1]["content"]
+        self.assertIn("20-products/22-askue.md", content)
+        self.assertIn("Платформа учёта в облаке МТС.", content)
+        self.assertIn("Ассистент: Для какого объекта?", content)
+        self.assertIn("Пользователь: Для сетевой компании.", content)
+        self.assertIn("русски", llm.messages[0]["content"])
+
+    def test_generation_failure_does_not_invent_product_facts(self) -> None:
+        consultant = Consultant(
+            _generation_settings(configured=True),
+            retriever=_RecordingRetriever(),
+            llm=_FailingLLM(),
+        )
+        result = consultant.answer("Сколько стоит платформа?")
+        self.assertNotIn("руб", result.answer.lower())
+        self.assertIn("не буду предполагать", result.answer)
+
+    def test_chat_and_embeddings_use_different_hosts(self) -> None:
+        settings = _generation_settings(configured=True)
+        client = LLMClient(settings)
+        fake = _FakeHttp()
+        client._client = fake
+        client.complete([{"role": "user", "content": "вопрос"}])
+        client.embed(["фрагмент"])
+
+        self.assertEqual(fake.urls[0], "https://llm.example/v1/chat/completions")
+        self.assertEqual(fake.urls[1], "http://127.0.0.1:11434/v1/embeddings")
+        self.assertEqual(fake.payloads[0]["model"], "cloud-model")
+        self.assertEqual(fake.payloads[1]["model"], "bge-m3")
+        self.assertEqual(fake.headers[0]["Authorization"], "Bearer cloud-key")
+        self.assertEqual(fake.headers[1]["Authorization"], "Bearer ollama")
+
+
+class _RecordingRetriever:
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+
+    def retrieve(self, query: str) -> list[RetrievedChunk]:
+        self.queries.append(query)
+        return [
+            RetrievedChunk(
+                document="20-products/22-askue.md",
+                snippet="Платформа учёта в облаке МТС.",
+                score=0.7,
+                title="Облачная платформа учёта электроэнергии",
+                headings="Что это",
+            )
+        ]
+
+    def close(self) -> None:
+        return None
+
+
+class _RecordingLLM:
+    def __init__(self) -> None:
+        self.messages: list[dict[str, str]] | None = None
+
+    def complete(self, messages: list[dict[str, str]]) -> str:
+        self.messages = messages
+        return "Платформа собирает показания в облаке МТС."
+
+    def close(self) -> None:
+        return None
+
+
+class _FailingLLM:
+    def complete(self, messages: list[dict[str, str]]) -> str:
+        del messages
+        from errors import LLMError
+
+        raise LLMError("HTTP 503")
+
+    def close(self) -> None:
+        return None
+
+
+class _FakeHttp:
+    def __init__(self) -> None:
+        self.urls: list[str] = []
+        self.payloads: list[dict] = []
+        self.headers: list[dict] = []
+
+    def post(self, url: str, headers: dict | None = None, json: dict | None = None):
+        self.urls.append(url)
+        self.headers.append(headers or {})
+        self.payloads.append(json or {})
+        if url.endswith("/embeddings"):
+            body = {"data": [{"index": 0, "embedding": [0.1, 0.2]}]}
+        else:
+            body = {"choices": [{"message": {"content": "ответ"}}]}
+        return _FakeResponse(body)
+
+    def close(self) -> None:
+        return None
+
+
+class _FakeResponse:
+    def __init__(self, body: dict) -> None:
+        self.status_code = 200
+        self._body = body
+
+    def json(self) -> dict:
+        return self._body
+
+
+def _generation_settings(*, configured: bool) -> Settings:
+    return Settings(
+        mode=AppMode.DEVELOPMENT,
+        data_dir=Path("data"),
+        sqlite_path=Path("data/energytool.db"),
+        llm_base_url="https://llm.example/v1" if configured else "",
+        llm_api_key="cloud-key" if configured else "",
+        embedding_base_url="http://127.0.0.1:11434/v1",
+        embedder_api_key="ollama",
+        reranker_base_url="",
+        reranker_api_key="",
+        llm_model="cloud-model" if configured else "",
+        embedding_model="bge-m3",
+        reranker_model="",
+        temperature=0.0,
+        max_tokens=128,
+        max_workers=1,
+        top_k=8,
+        reranker_top_n=4,
+        chunker="common",
+        request_timeout_seconds=5.0,
+        vector_store="qdrant",
+        qdrant_url="http://127.0.0.1:6333",
+        qdrant_collection="energytool",
+        log_level="WARNING",
+    )
 
 
 class ApiTests(unittest.TestCase):
