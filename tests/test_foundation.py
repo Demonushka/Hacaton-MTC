@@ -8,8 +8,11 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
+
+import httpx
 from pathlib import Path
 from unittest.mock import patch
 
@@ -812,6 +815,155 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(fake.headers[0]["Authorization"], "Bearer cloud-key")
         self.assertEqual(fake.headers[1]["Authorization"], "Bearer ollama")
 
+    def test_rate_limit_waits_then_returns_the_model_answer(self) -> None:
+        client = LLMClient(_generation_settings(configured=True))
+        client._client = _ScriptedHttp(
+            [
+                _HttpResponse(429, headers={"Retry-After": "12"}),
+                _HttpResponse(200, {"choices": [{"message": {"content": "готовый ответ"}}]}),
+            ]
+        )
+        with patch("llm_client.time.sleep") as slept:
+            with self.assertLogs("llm_client", level="INFO") as captured:
+                answer = client.complete([{"role": "user", "content": "вопрос"}])
+
+        self.assertEqual(answer, "готовый ответ")
+        self.assertEqual(client._client.calls, 2)
+        self.assertEqual(slept.call_args.args, (12.0,))
+        journal = "\n".join(captured.output)
+        self.assertIn("Обращение /chat/completions, попытка 1 из 3", journal)
+        self.assertIn("статус 429", journal)
+        self.assertIn("Пауза 12.0 с перед повтором /chat/completions", journal)
+        self.assertIn("статус 200", journal)
+
+    def test_rate_limit_without_header_uses_the_longer_pauses(self) -> None:
+        client = LLMClient(_generation_settings(configured=True))
+        client._client = _ScriptedHttp([_HttpResponse(429), _HttpResponse(429), _HttpResponse(429)])
+        with patch("llm_client.time.sleep") as slept:
+            with self.assertRaises(LLMError) as failure:
+                client.complete([{"role": "user", "content": "вопрос"}])
+
+        self.assertEqual(client._client.calls, 3)
+        self.assertEqual([call.args[0] for call in slept.call_args_list], [5.0, 15.0])
+        self.assertIn("HTTP 429", str(failure.exception))
+
+    def test_timeout_is_retried_once_and_can_succeed(self) -> None:
+        client = LLMClient(_generation_settings(configured=True))
+        client._client = _EffectHttp(
+            [
+                httpx.TimeoutException("timed out"),
+                _HttpResponse(200, {"choices": [{"message": {"content": "после таймаута"}}]}),
+                _HttpResponse(200, {"choices": [{"message": {"content": "третья попытка не нужна"}}]}),
+            ]
+        )
+        with patch("llm_client.time.sleep") as slept:
+            answer = client.complete([{"role": "user", "content": "вопрос"}])
+
+        self.assertEqual(answer, "после таймаута")
+        self.assertEqual(client._client.calls, 2)
+        self.assertEqual(slept.call_count, 1)
+
+    def test_second_timeout_stops_without_a_third_attempt(self) -> None:
+        client = LLMClient(_generation_settings(configured=True))
+        client._client = _EffectHttp(
+            [
+                httpx.TimeoutException("timed out"),
+                httpx.TimeoutException("timed out"),
+                _HttpResponse(200, {"choices": [{"message": {"content": "лишнее"}}]}),
+            ]
+        )
+        with patch("llm_client.time.sleep"):
+            with self.assertRaises(LLMError) as failure:
+                client.complete([{"role": "user", "content": "вопрос"}])
+
+        self.assertEqual(client._client.calls, 2)
+        self.assertIn("Таймаут", str(failure.exception))
+
+    def test_fast_network_error_is_still_retried_three_times(self) -> None:
+        client = LLMClient(_generation_settings(configured=True))
+        client._client = _EffectHttp([httpx.ConnectError("refused")] * 3)
+        with patch("llm_client.time.sleep") as slept:
+            with self.assertRaises(LLMError):
+                client.complete([{"role": "user", "content": "вопрос"}])
+
+        self.assertEqual(client._client.calls, 3)
+        self.assertEqual(slept.call_count, 2)
+
+    def test_conflict_and_auth_errors_are_not_retried(self) -> None:
+        client = LLMClient(_generation_settings(configured=True))
+        for status in (401, 409):
+            scripted = _ScriptedHttp([_HttpResponse(status), _HttpResponse(status)])
+            client._client = scripted
+            with patch("llm_client.time.sleep") as slept:
+                with self.assertRaises(LLMError) as failure:
+                    client.complete([{"role": "user", "content": "вопрос"}])
+            self.assertEqual(scripted.calls, 1)
+            self.assertEqual(slept.call_count, 0)
+            self.assertIn(f"HTTP {status}", str(failure.exception))
+
+    def test_exhausted_deadline_does_not_call_the_model(self) -> None:
+        client = LLMClient(_generation_settings(configured=True, timeout=90.0))
+        client._client = _ScriptedHttp(
+            [_HttpResponse(200, {"choices": [{"message": {"content": "не должен вызваться"}}]})]
+        )
+        client.set_run_deadline(time.monotonic())
+        with self.assertRaises(LLMError) as failure:
+            client.complete([{"role": "user", "content": "вопрос"}])
+
+        self.assertEqual(client._client.calls, 0)
+        self.assertIn("Лимит времени", str(failure.exception))
+
+    def test_deadline_shrinks_the_request_timeout(self) -> None:
+        client = LLMClient(_generation_settings(configured=True, timeout=90.0))
+        scripted = _ScriptedHttp(
+            [_HttpResponse(200, {"choices": [{"message": {"content": "успел"}}]})]
+        )
+        client._client = scripted
+        client.set_run_deadline(time.monotonic() + 20)
+        self.assertEqual(client.complete([{"role": "user", "content": "вопрос"}]), "успел")
+        self.assertEqual(scripted.calls, 1)
+        self.assertGreater(scripted.timeouts[0], 10)
+        self.assertLess(scripted.timeouts[0], 20)
+
+    def test_question_budget_skips_a_pause_that_would_not_fit(self) -> None:
+        client = LLMClient(_generation_settings(configured=True))
+        client._client = _ScriptedHttp([_HttpResponse(429), _HttpResponse(429), _HttpResponse(429)])
+        client.begin_question(8)
+        with patch("llm_client.time.sleep") as slept:
+            with self.assertRaises(LLMError) as failure:
+                client.complete([{"role": "user", "content": "вопрос"}])
+
+        self.assertEqual(client._client.calls, 1)
+        self.assertEqual(slept.call_count, 0)
+        self.assertIn("HTTP 429", str(failure.exception))
+
+    def test_repeated_failures_still_write_every_question(self) -> None:
+        settings = _generation_settings(configured=True)
+        client = LLMClient(settings)
+        scripted = _ScriptedHttp([_HttpResponse(429)] * 9)
+        client._client = scripted
+        consultant = Consultant(settings, retriever=_EmptyRetriever(), llm=client)
+        questions = [("a", "один"), ("b", "два"), ("c", "три")]
+        with patch("llm_client.time.sleep"):
+            with self.assertLogs("solution", level="INFO") as captured:
+                rows = build_rows(questions, lambda question: consultant.answer(question).answer)
+        consultant.close()
+
+        self.assertEqual([item_id for item_id, _ in rows], ["a", "b", "c"])
+        self.assertTrue(all(answer == GENERATION_FAILED_ANSWER for _, answer in rows))
+        self.assertEqual(scripted.calls, 9)
+        journal = "\n".join(captured.output)
+        self.assertIn("Вопрос id=a обработан за", journal)
+        self.assertIn("Вопрос id=c обработан за", journal)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "submission.csv"
+            write_submission(path, rows)
+            with path.open(encoding="utf-8", newline="") as handle:
+                written = list(csv.DictReader(handle))
+        self.assertEqual([item["id"] for item in written], ["a", "b", "c"])
+        self.assertTrue(all(item["answer"].strip() for item in written))
+
 
 class _BoomEmbedder:
     def embed(self, texts: list[str]) -> list[list[float]]:
@@ -954,7 +1106,14 @@ class _FakeHttp:
         self.payloads: list[dict] = []
         self.headers: list[dict] = []
 
-    def post(self, url: str, headers: dict | None = None, json: dict | None = None):
+    def post(
+        self,
+        url: str,
+        headers: dict | None = None,
+        json: dict | None = None,
+        timeout: float | None = None,
+    ):
+        del timeout
         self.urls.append(url)
         self.headers.append(headers or {})
         self.payloads.append(json or {})
@@ -975,11 +1134,19 @@ class _ScriptedHttp:
         self._responses = list(responses)
         self.calls = 0
         self.urls: list[str] = []
+        self.timeouts: list[float | None] = []
 
-    def post(self, url: str, headers: dict | None = None, json: dict | None = None):
+    def post(
+        self,
+        url: str,
+        headers: dict | None = None,
+        json: dict | None = None,
+        timeout: float | None = None,
+    ):
         del headers, json
         self.calls += 1
         self.urls.append(url)
+        self.timeouts.append(timeout)
         return self._responses.pop(0)
 
     def close(self) -> None:
@@ -987,10 +1154,18 @@ class _ScriptedHttp:
 
 
 class _HttpResponse:
-    def __init__(self, status: int, body: dict | None = None, *, broken: bool = False) -> None:
+    def __init__(
+        self,
+        status: int,
+        body: dict | None = None,
+        *,
+        broken: bool = False,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.status_code = status
         self._body = body or {}
         self._broken = broken
+        self.headers = headers or {}
 
     def json(self) -> dict:
         if self._broken:
@@ -998,9 +1173,33 @@ class _HttpResponse:
         return self._body
 
 
+class _EffectHttp:
+    def __init__(self, effects: list[object]) -> None:
+        self._effects = list(effects)
+        self.calls = 0
+
+    def post(
+        self,
+        url: str,
+        headers: dict | None = None,
+        json: dict | None = None,
+        timeout: float | None = None,
+    ):
+        del url, headers, json, timeout
+        self.calls += 1
+        effect = self._effects.pop(0)
+        if isinstance(effect, BaseException):
+            raise effect
+        return effect
+
+    def close(self) -> None:
+        return None
+
+
 class _FakeResponse:
     def __init__(self, body: dict) -> None:
         self.status_code = 200
+        self.headers: dict[str, str] = {}
         self._body = body
 
     def json(self) -> dict:
@@ -1012,6 +1211,7 @@ def _generation_settings(
     configured: bool,
     reranker: bool = False,
     reranker_top_n: int = 2,
+    timeout: float = 5.0,
 ) -> Settings:
     return Settings(
         mode=AppMode.DEVELOPMENT,
@@ -1032,7 +1232,7 @@ def _generation_settings(
         top_k=8,
         reranker_top_n=reranker_top_n,
         chunker="common",
-        request_timeout_seconds=5.0,
+        request_timeout_seconds=timeout,
         vector_store="qdrant",
         qdrant_url="http://127.0.0.1:6333",
         qdrant_collection="energytool",

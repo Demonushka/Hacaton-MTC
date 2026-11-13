@@ -17,12 +17,14 @@ from __future__ import annotations
 import csv
 import logging
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from config import data_dir_was_set, get_settings
 from consultant import SEARCH_FAILED_ANSWER, Consultant
+from llm_client import PLATFORM_LIMIT_SECONDS, RUN_BUDGET_SECONDS
 from documents import find_knowledge_base, input_directories
 from logging_config import configure_logging
 from retrieval import Retriever
@@ -104,16 +106,24 @@ def build_rows(
 
 def _answer_one(item_id: str, question: str, answer_fn: Callable[[str], str]) -> str:
     """Вернуть непустую ячейку. Ошибка поиска не подменяется отказом «в базе нет»."""
+    started = time.perf_counter()
     try:
-        text = answer_fn(question)
-    except Exception as exc:
-        logger.warning("Вопрос id=%s не обработан: %s", item_id, _safe_detail(exc))
-        text = SEARCH_FAILED_ANSWER
-    try:
-        return render_answer(text)
-    except ValueError:
-        logger.warning("Вопрос id=%s вернул пустой ответ, записан технический ответ", item_id)
-        return render_answer(SEARCH_FAILED_ANSWER)
+        try:
+            text = answer_fn(question)
+        except Exception as exc:
+            logger.warning("Вопрос id=%s не обработан: %s", item_id, _safe_detail(exc))
+            text = SEARCH_FAILED_ANSWER
+        try:
+            return render_answer(text)
+        except ValueError:
+            logger.warning("Вопрос id=%s вернул пустой ответ, записан технический ответ", item_id)
+            return render_answer(SEARCH_FAILED_ANSWER)
+    finally:
+        logger.info(
+            "Вопрос id=%s обработан за %.3f с",
+            item_id,
+            time.perf_counter() - started,
+        )
 
 
 def write_submission(path: Path, rows: list[tuple[str, str]]) -> None:
@@ -201,6 +211,7 @@ def index_available_knowledge(
 
 def main() -> None:
     _configure_stdio()
+    started = time.monotonic()
     settings = get_settings()
     configure_logging(settings.log_level)
     strict_data_dir = data_dir_was_set()
@@ -212,6 +223,12 @@ def main() -> None:
         len(questions),
         settings.max_workers,
     )
+    logger.info(
+        "Бюджет обращений к модели %.0f с, запас до лимита %.0f с составляет %.0f с",
+        RUN_BUDGET_SECONDS,
+        PLATFORM_LIMIT_SECONDS,
+        PLATFORM_LIMIT_SECONDS - RUN_BUDGET_SECONDS,
+    )
 
     logger.info(
         "Эмбеддинги: модель %s, адрес задан: %s",
@@ -220,6 +237,7 @@ def main() -> None:
     )
     retriever = Retriever(settings)
     consultant = Consultant(settings, retriever=retriever)
+    consultant.set_run_deadline(started + RUN_BUDGET_SECONDS)
     try:
         status = index_available_knowledge(
             retriever,
@@ -234,7 +252,12 @@ def main() -> None:
 
     output = Path.cwd() / "submission.csv"
     write_submission(output, rows)
-    logger.info("Записан %s, строк: %s", output, len(rows))
+    logger.info(
+        "Общее время выполнения %.3f с. Записан %s, строк: %s",
+        time.monotonic() - started,
+        output,
+        len(rows),
+    )
 
 
 def _safe_detail(exc: BaseException) -> str:

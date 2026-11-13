@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from config import Settings
 from dialog import latest_user_text, parse_question
 from errors import EnergytoolError
-from llm_client import LLMClient
+from llm_client import QUESTION_BUDGET_SECONDS, LLMClient
 from prompts import build_messages
 from retrieval import RetrievedChunk, Retriever
 
@@ -67,12 +67,26 @@ class Consultant:
         self._retriever.close()
         self._llm.close()
 
+    def set_run_deadline(self, deadline: float | None) -> None:
+        """Один предел и для эмбеддингов поиска, и для генерации ответа."""
+        for owner in (self._llm, self._retriever):
+            setter = getattr(owner, "set_run_deadline", None)
+            if callable(setter):
+                setter(deadline)
+
     def answer(self, question: str) -> ConsultationResult:
         """Ответить на один независимый вопрос платформы или на собранный диалог.
 
         question может быть одиночной репликой или стенограммой с метками
         «Пользователь» и «Ассистент». Учитывается последняя реплика пользователя.
         """
+        self._begin_question_limit()
+        try:
+            return self._answer(question)
+        finally:
+            self._end_question_limit()
+
+    def _answer(self, question: str) -> ConsultationResult:
         turns = parse_question(question)
         query = latest_user_text(turns)
         try:
@@ -90,6 +104,18 @@ class Consultant:
             logger.warning("Генерация ответа не выполнена: %s", _public_error(exc))
             return ConsultationResult(answer=GENERATION_FAILED_ANSWER, sources=sources)
         return ConsultationResult(answer=answer, sources=sources)
+
+    def _begin_question_limit(self) -> None:
+        for owner in (self._llm, self._retriever):
+            begin = getattr(owner, "begin_question", None)
+            if callable(begin):
+                begin(QUESTION_BUDGET_SECONDS)
+
+    def _end_question_limit(self) -> None:
+        for owner in (self._llm, self._retriever):
+            end = getattr(owner, "end_question", None)
+            if callable(end):
+                end()
 
     def _rerank_sources(
         self,

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 
@@ -20,7 +21,30 @@ import httpx
 from config import Settings
 from errors import ConfigurationError, LLMError
 
-_RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504}
+logger = logging.getLogger(__name__)
+
+# Лимит платформы — 1200 с на весь запуск. Обращения к модели
+# останавливаются раньше, чтобы submission.csv успел записаться.
+PLATFORM_LIMIT_SECONDS = 1200.0
+RUN_BUDGET_SECONDS = 1140.0
+# Один вопрос может пережить один полный таймаут и одну повторную попытку,
+# но не три ожидания по 90 с.
+QUESTION_BUDGET_SECONDS = 200.0
+
+# 408 и 5xx часто проходят со второй попытки. 409, 400 и ошибки доступа
+# повторять бессмысленно: тот же запрос завершится так же.
+_RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
+_MAX_ATTEMPTS = 3
+# Таймаут стоит до 90 с. Третья такая попытка уже не помещается в запас
+# времени, а в журнале полезной была именно одна повторная попытка.
+_TIMEOUT_ATTEMPTS = 2
+_BACKOFF_START = 0.5
+# Быстрые повторы 429 в журнале прогона заканчивались тем же отказом.
+# Паузы 5 и 15 с дают лимиту восстановиться и не съедают бюджет запуска.
+_RATE_LIMIT_WAITS = (5.0, 15.0)
+_RETRY_AFTER_CAP = 20.0
+_MIN_ATTEMPT_SECONDS = 5.0
+_DEADLINE_MARGIN = 2.0
 
 
 class LLMClient:
@@ -29,6 +53,20 @@ class LLMClient:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._client: httpx.Client | None = None
+        self._run_deadline: float | None = None
+        self._question_deadline: float | None = None
+
+    def set_run_deadline(self, deadline: float | None) -> None:
+        """Монотонный предел всех обращений этого клиента. None снимает предел."""
+        self._run_deadline = deadline
+
+    def begin_question(self, budget_seconds: float) -> None:
+        """Ограничить следующий вопрос, не трогая общий предел запуска."""
+        self._question_deadline = time.monotonic() + max(0.0, budget_seconds)
+
+    def end_question(self) -> None:
+        """Снять предел вопроса, чтобы следующий запрос начал свой отсчёт."""
+        self._question_deadline = None
 
     def close(self) -> None:
         if self._client is not None:
@@ -119,28 +157,50 @@ class LLMClient:
     def _post(self, base_url: str, path: str, payload: dict[str, Any], api_key: str) -> dict[str, Any]:
         url = f"{base_url.rstrip('/')}{path}"
         headers = {"Authorization": f"Bearer {api_key}"}
-        delay_seconds = 0.5
+        backoff = _BACKOFF_START
+        rate_limit_index = 0
         last_status: int | None = None
+        call_limit = _MAX_ATTEMPTS
 
-        # Регламент просит ограниченный повтор при 429, таймауте и 5xx.
-        # Тело ответа и заголовок авторизации в журнал не пишутся.
-        for attempt in range(1, 4):
+        # Тело ответа, адрес с ключом и заголовок авторизации в журнал не пишутся.
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            timeout = self._attempt_timeout(path)
+            started = time.perf_counter()
             try:
-                response = self._http().post(url, headers=headers, json=payload)
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
-                if attempt == 3:
+                response = self._http().post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=timeout,
+                )
+            except httpx.TimeoutException as exc:
+                call_limit = _TIMEOUT_ATTEMPTS
+                self._log_attempt(path, attempt, call_limit, time.perf_counter() - started, "таймаут")
+                if attempt >= _TIMEOUT_ATTEMPTS or not self._pause(path, backoff):
                     raise LLMError("Таймаут или сетевая ошибка при обращении к модели") from exc
-                time.sleep(delay_seconds)
-                delay_seconds *= 2
+                backoff *= 2
+                continue
+            except httpx.TransportError as exc:
+                self._log_attempt(path, attempt, _MAX_ATTEMPTS, time.perf_counter() - started, "сеть")
+                if attempt >= _MAX_ATTEMPTS or not self._pause(path, backoff):
+                    raise LLMError("Таймаут или сетевая ошибка при обращении к модели") from exc
+                backoff *= 2
                 continue
 
-            if response.status_code in _RETRYABLE_STATUS and attempt < 3:
-                last_status = response.status_code
-                time.sleep(delay_seconds)
-                delay_seconds *= 2
+            status = response.status_code
+            self._log_attempt(path, attempt, call_limit, time.perf_counter() - started, str(status))
+            if status in _RETRYABLE_STATUS and attempt < _MAX_ATTEMPTS:
+                last_status = status
+                delay = self._retry_delay(status, response, backoff, rate_limit_index)
+                if status == 429:
+                    rate_limit_index += 1
+                else:
+                    backoff *= 2
+                if not self._pause(path, delay):
+                    raise LLMError(f"Модель вернула HTTP {status}")
                 continue
-            if response.status_code >= 400:
-                raise LLMError(f"Модель вернула HTTP {response.status_code}")
+            if status >= 400:
+                raise LLMError(f"Модель вернула HTTP {status}")
             try:
                 body = response.json()
             except ValueError as exc:
@@ -151,6 +211,73 @@ class LLMClient:
 
         raise LLMError(f"Модель недоступна, последний статус {last_status}")
 
+    def _attempt_timeout(self, path: str) -> float:
+        """Не начинать запрос, который заведомо выйдет за оставшийся запас."""
+        configured = float(self._settings.request_timeout_seconds)
+        remaining = self._remaining()
+        if remaining is None:
+            return configured
+        available = remaining - _DEADLINE_MARGIN
+        if available < _MIN_ATTEMPT_SECONDS:
+            logger.info(
+                "Обращение %s не начато: до лимита %.1f с",
+                path,
+                max(0.0, remaining),
+            )
+            raise LLMError("Лимит времени выполнения исчерпан до обращения к модели")
+        return min(configured, available)
+
+    def _remaining(self) -> float | None:
+        marks = [
+            mark
+            for mark in (self._run_deadline, self._question_deadline)
+            if mark is not None
+        ]
+        if not marks:
+            return None
+        return min(marks) - time.monotonic()
+
+    def _retry_delay(
+        self,
+        status: int,
+        response: httpx.Response,
+        backoff: float,
+        rate_limit_index: int,
+    ) -> float:
+        if status != 429:
+            return backoff
+        scheduled = _RATE_LIMIT_WAITS[min(rate_limit_index, len(_RATE_LIMIT_WAITS) - 1)]
+        hinted = _retry_after_seconds(response)
+        if hinted is None:
+            return scheduled
+        # Заголовок не должен ни сокращать нашу паузу, ни удерживать запуск надолго.
+        return max(scheduled, min(hinted, _RETRY_AFTER_CAP))
+
+    def _pause(self, path: str, delay: float) -> bool:
+        """Подождать перед повтором. False значит, что пауза уже не входит в лимит."""
+        remaining = self._remaining()
+        if remaining is not None and delay + _MIN_ATTEMPT_SECONDS > remaining:
+            logger.info(
+                "Повтор %s отменён: до лимита %.1f с, пауза %.1f с не помещается",
+                path,
+                max(0.0, remaining),
+                delay,
+            )
+            return False
+        logger.info("Пауза %.1f с перед повтором %s", delay, path)
+        time.sleep(delay)
+        return True
+
+    def _log_attempt(self, path: str, attempt: int, limit: int, elapsed: float, status: str) -> None:
+        logger.info(
+            "Обращение %s, попытка %s из %s, %.3f с, статус %s",
+            path,
+            attempt,
+            limit,
+            elapsed,
+            status,
+        )
+
     def _http(self) -> httpx.Client:
         if self._client is None:
             # Локальная Ollama живёт на 127.0.0.1. Системный прокси Windows
@@ -160,6 +287,20 @@ class LLMClient:
                 trust_env=False,
             )
         return self._client
+
+
+def _retry_after_seconds(response: httpx.Response) -> float | None:
+    """Прочитать Retry-After в секундах. Дату и пустое значение не угадывать."""
+    raw = response.headers.get("Retry-After", "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if value <= 0:
+        return None
+    return value
 
 
 def build_chat_payload(

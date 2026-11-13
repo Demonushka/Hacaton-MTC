@@ -154,6 +154,23 @@ class Retriever:
         if close is not None:
             close()
 
+    def set_run_deadline(self, deadline: float | None) -> None:
+        """Передать общий предел времени клиенту эмбеддингов."""
+        setter = getattr(self._llm, "set_run_deadline", None)
+        if callable(setter):
+            setter(deadline)
+
+    def begin_question(self, budget_seconds: float) -> None:
+        """Ограничить эмбеддинг одного вопроса тем же бюджетом, что и генерацию."""
+        begin = getattr(self._llm, "begin_question", None)
+        if callable(begin):
+            begin(budget_seconds)
+
+    def end_question(self) -> None:
+        end = getattr(self._llm, "end_question", None)
+        if callable(end):
+            end()
+
     def retrieve(self, query: str) -> list[RetrievedChunk]:
         """Найти фрагменты.
 
