@@ -85,12 +85,27 @@ def load_knowledge_documents(path: Path) -> list[KnowledgeDocument]:
     return documents
 
 
-def find_knowledge_base(data_dir: Path) -> Path | None:
-    """Найти архив базы, если он уже лежит локально. Не скачивает его."""
+def find_knowledge_base(data_dir: Path, *, strict: bool = False) -> Path | None:
+    """Найти архив базы, если он уже лежит локально. Не скачивает его.
+
+    strict=True используется, когда DATA_DIR задан явно: архив ищется
+    только в этом каталоге. Без явного DATA_DIR сохраняется прежний
+    запасной поиск в текущем каталоге.
+    """
     names = ("knowledge-base.zip", "knowledge_base.zip", "kb.zip")
-    roots = [data_dir, Path.cwd() / data_dir, Path.cwd()]
+    return _first_existing(data_dir, names, strict=strict)
+
+
+def input_directories(data_dir: Path, *, strict: bool) -> list[Path]:
+    """Каталоги, где можно искать входные файлы."""
+    if strict:
+        return [data_dir]
+    return [data_dir, Path.cwd() / data_dir, Path.cwd()]
+
+
+def _first_existing(data_dir: Path, names: tuple[str, ...], *, strict: bool) -> Path | None:
     seen: set[Path] = set()
-    for root in roots:
+    for root in input_directories(data_dir, strict=strict):
         for name in names:
             candidate = (root / name).resolve()
             if candidate in seen:

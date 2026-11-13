@@ -24,6 +24,10 @@ from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
 
+# Имя из материалов кейса. Платформа обычно передаёт его в EMB_MODEL.
+# Если переменная пуста, это запасной вариант для того же прокси, а не локальная Ollama.
+PLATFORM_EMBEDDING_MODEL = "BAAI/bge-m3"
+
 
 class AppMode(StrEnum):
     DEVELOPMENT = "development"
@@ -57,6 +61,7 @@ class Settings:
     qdrant_url: str
     qdrant_collection: str
     log_level: str
+    hybrid_search_enabled: bool = False
 
     @property
     def llm_configured(self) -> bool:
@@ -102,7 +107,7 @@ def load_settings(*, dotenv: bool | None = None) -> Settings:
         # Платформа отдаёт один прокси. Отдельный адрес эмбеддингов
         # и реранкера используется, только если его передали явно.
         vector_store = vector_store or "local"
-        embedding_model = _env("EMB_MODEL")
+        embedding_model = _submission_embedding_model()
         embedding_base_url = embedding_base_url or llm_base_url
         reranker_base_url = reranker_base_url or llm_base_url
 
@@ -137,6 +142,7 @@ def load_settings(*, dotenv: bool | None = None) -> Settings:
         qdrant_url=_env("QDRANT_URL", default="http://127.0.0.1:6333").rstrip("/"),
         qdrant_collection=_env("QDRANT_COLLECTION", default="energytool"),
         log_level=_env("LOG_LEVEL", default="INFO"),
+        hybrid_search_enabled=_flag("HYBRID_SEARCH_ENABLED"),
     )
 
 
@@ -144,6 +150,30 @@ def load_settings(*, dotenv: bool | None = None) -> Settings:
 def get_settings() -> Settings:
     """Настройки процесса. Сбрасывайте cache_clear() в тестах после смены окружения."""
     return load_settings()
+
+
+def _submission_embedding_model() -> str:
+    """Взять EMB_MODEL платформы либо запасное имя BAAI/bge-m3.
+
+    Запасное имя нужно только когда переменная пуста. Явное значение
+    платформы не заменяется. Ключ API здесь не читается и не пишется в журнал.
+    """
+    configured = _env("EMB_MODEL")
+    if configured:
+        return configured
+    logger.warning(
+        "EMB_MODEL не задан. Для эмбеддингов используется %s на прокси платформы",
+        PLATFORM_EMBEDDING_MODEL,
+    )
+    return PLATFORM_EMBEDDING_MODEL
+
+
+def data_dir_was_set() -> bool:
+    """True, только если окружение передало непустое значение DATA_DIR.
+
+    Буквальное имя переменной считается незаданным, как и у остальных настроек.
+    """
+    return bool(_env("DATA_DIR"))
 
 
 def _detect_mode() -> AppMode:
@@ -164,6 +194,11 @@ def _explicit_mode(raw: str) -> AppMode | None:
     if normalized in {"submission", "platform"}:
         return AppMode.SUBMISSION
     return None
+
+
+def _flag(name: str) -> bool:
+    """Истина только для явного включающего значения. По умолчанию флаг выключен."""
+    return _env(name).lower() in {"1", "true", "yes", "on"}
 
 
 def _env(*names: str, default: str = "") -> str:

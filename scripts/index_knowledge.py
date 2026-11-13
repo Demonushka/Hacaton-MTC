@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from config import get_settings  # noqa: E402
+from config import data_dir_was_set, get_settings  # noqa: E402
 from documents import find_knowledge_base  # noqa: E402
 from errors import EnergytoolError  # noqa: E402
 from retrieval import Retriever  # noqa: E402
@@ -33,8 +33,11 @@ def main() -> None:
     args = parser.parse_args()
 
     settings = get_settings()
-    archive = find_knowledge_base(settings.data_dir)
+    strict = data_dir_was_set()
+    archive = find_knowledge_base(settings.data_dir, strict=strict)
     if archive is None:
+        if strict:
+            raise SystemExit(f"Архив базы не найден в {settings.data_dir}.")
         raise SystemExit(
             "Архив базы не найден. Ожидается knowledge-base.zip в DATA_DIR или в корне проекта."
         )

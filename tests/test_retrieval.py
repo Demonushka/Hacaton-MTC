@@ -5,14 +5,28 @@ from __future__ import annotations
 import tempfile
 import unittest
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 
 from config import AppMode, Settings
+from consultant import Consultant
 from documents import chunk_documents, find_knowledge_base, load_knowledge_documents
-from errors import ConfigurationError, VectorStoreError
-from retrieval import expand_query, filename_tokens, Retriever, transliterate
+from errors import ConfigurationError, LLMError, VectorStoreError
+from retrieval import (
+    RRF_K,
+    bm25_query_tokens,
+    bm25_search,
+    expand_query,
+    filename_tokens,
+    reciprocal_rank_fusion,
+    Retriever,
+    tokenize,
+    transliterate,
+)
 from vector_store import (
     LocalVectorStore,
+    StoredChunk,
+    VectorHit,
     parse_count,
     parse_search_hits,
     parse_vector_size,
@@ -106,9 +120,11 @@ class LocalIndexTests(unittest.TestCase):
         self.assertIn("Солнеч", hits[0].snippet)
         self.assertGreaterEqual(hits[0].score or 0, hits[-1].score or 0)
 
-    def test_unavailable_store_returns_no_hits(self) -> None:
+    def test_unavailable_store_is_not_an_empty_search(self) -> None:
         retriever = Retriever(_settings(Path(".")), store=_DownStore(), llm=RecordingEmbedder())
-        self.assertEqual(retriever.retrieve("солнечные панели"), [])
+        with self.assertRaises(VectorStoreError) as caught:
+            retriever.retrieve("солнечные панели")
+        self.assertTrue(caught.exception.unavailable)
 
 
 class AbbreviationQueryTests(unittest.TestCase):
@@ -194,6 +210,139 @@ class QdrantParserTests(unittest.TestCase):
             parse_search_hits({"result": {"points": []}})
 
 
+class HybridSearchTests(unittest.TestCase):
+    def test_disabled_hybrid_matches_vector_search_and_skips_text(self) -> None:
+        store = _scripted_store(fail_text=True)
+        retriever = Retriever(_hybrid_settings(False), store=store, llm=_FixedEmbedder())
+        hits = retriever.retrieve("Что такое АСКУЭ?")
+
+        self.assertEqual([hit.document for hit in hits], ["solar.md", "news.md"])
+        self.assertEqual(hits[0].score, 1.0)
+        self.assertEqual(store.text_calls, 0)
+
+    def test_text_channel_adds_a_fragment_missed_by_vectors(self) -> None:
+        store = _scripted_store(vector_ids=["solar"])
+        vector_only = Retriever(_hybrid_settings(False, top_k=2), store=store, llm=_FixedEmbedder())
+        hybrid = Retriever(_hybrid_settings(True, top_k=2), store=store, llm=_FixedEmbedder())
+
+        self.assertEqual([hit.document for hit in vector_only.retrieve("Что такое АСКУЭ?")], ["solar.md"])
+        self.assertEqual(
+            [hit.document for hit in hybrid.retrieve("Что такое АСКУЭ?")],
+            ["solar.md", "askue-body.md"],
+        )
+
+    def test_rrf_merges_sorts_and_drops_duplicates(self) -> None:
+        vector_hits = [
+            _fusion_hit("c", "news.md", 0.2),
+            _fusion_hit("a", "askue.md", 0.9),
+        ]
+        text_hits = [
+            _fusion_hit("b", "askue-body.md", 4.0),
+            _fusion_hit("a", "askue.md", 3.0),
+            _fusion_hit("a", "askue.md", 1.0),
+        ]
+        fused = reciprocal_rank_fusion(vector_hits, text_hits, limit=5)
+
+        self.assertEqual([hit.point_id for hit in fused], ["a", "c", "b"])
+        self.assertEqual(len({hit.point_id for hit in fused}), 3)
+        self.assertAlmostEqual(fused[0].score, 1 / (RRF_K + 2) + 1 / (RRF_K + 2))
+        self.assertAlmostEqual(fused[1].score, 1 / (RRF_K + 1))
+        self.assertGreater(fused[0].score, fused[1].score)
+
+    def test_bm25_query_drops_question_words_and_keeps_terms(self) -> None:
+        self.assertEqual(bm25_query_tokens("Что такое АСКУЭ?"), ["аскуэ"])
+        self.assertEqual(bm25_query_tokens("Что такое ОРЭМ?"), ["орэм"])
+        self.assertEqual(bm25_query_tokens("Что такое ГТП?"), ["гтп"])
+        self.assertEqual(bm25_query_tokens("Меркурий-230"), ["меркурий", "230"])
+        self.assertEqual(
+            bm25_query_tokens("Можно ли подключить счётчик?"),
+            ["подключить", "счётчик"],
+        )
+        self.assertEqual(bm25_query_tokens("SMART Metering Telegram"), ["smart", "metering", "telegram"])
+        self.assertEqual(tokenize("Что такое АСКУЭ?"), ["что", "такое", "аскуэ"])
+
+    def test_question_words_only_do_not_match_faq_text(self) -> None:
+        chunks = [
+            StoredChunk(id="faq", document="faq.md", text="Что такое ГТП: группа точек поставки."),
+            StoredChunk(id="askue", document="askue.md", text="Платформа АСКУЭ собирает показания."),
+        ]
+        self.assertEqual(bm25_search("Что такое?", chunks, 5), [])
+        self.assertEqual(bm25_search("Что такое АСКУЭ?", chunks, 1)[0].document, "askue.md")
+
+    def test_stopword_query_keeps_the_vector_list(self) -> None:
+        store = _scripted_store()
+        retriever = Retriever(_hybrid_settings(True), store=store, llm=_FixedEmbedder())
+        hits = retriever.retrieve("Что такое?")
+        self.assertEqual([hit.document for hit in hits], ["solar.md", "news.md"])
+        self.assertEqual(hits[0].score, 1.0)
+        self.assertEqual(hits[1].score, 0.99)
+
+    def test_disabled_hybrid_ignores_question_words(self) -> None:
+        store = _scripted_store()
+        retriever = Retriever(_hybrid_settings(False), store=store, llm=_FixedEmbedder())
+        hits = retriever.retrieve("Что такое АСКУЭ?")
+        self.assertEqual([hit.document for hit in hits], ["solar.md", "news.md"])
+        self.assertEqual([hit.score for hit in hits], [1.0, 0.99])
+        self.assertEqual(store.text_calls, 0)
+
+    def test_bm25_finds_russian_words_abbreviations_and_model_codes(self) -> None:
+        chunks = _sample_chunks()
+        self.assertEqual(bm25_search("АСКУЭ,", chunks, 3)[0].document, "askue.md")
+        self.assertEqual(bm25_search("орэм", chunks, 3)[0].document, "orem.md")
+        self.assertEqual(bm25_search("Меркурий 230", chunks, 3)[0].document, "mercury.md")
+        self.assertEqual(bm25_search("электроэнергии", chunks, 3)[0].document, "askue.md")
+        self.assertEqual(bm25_search("SMART Metering", chunks, 3)[0].document, "english.md")
+        repeated = bm25_search("учёт", chunks, 5)
+        self.assertEqual(repeated[0].document, "repeated.md")
+        self.assertEqual(bm25_search("???", chunks, 3), [])
+        self.assertEqual(bm25_search("квантовый", chunks, 3), [])
+
+    def test_blank_query_does_not_search(self) -> None:
+        store = _scripted_store()
+        retriever = Retriever(_hybrid_settings(True), store=store, llm=_ExplodingEmbedder())
+        self.assertEqual(retriever.retrieve("   "), [])
+        self.assertEqual(store.text_calls, 0)
+
+    def test_text_channel_failure_keeps_the_vector_hits(self) -> None:
+        store = _scripted_store(fail_text=True)
+        retriever = Retriever(_hybrid_settings(True), store=store, llm=_FixedEmbedder())
+        hits = retriever.retrieve("Что такое АСКУЭ?")
+        self.assertEqual([hit.document for hit in hits], ["solar.md", "news.md"])
+        self.assertEqual(hits[0].score, 1.0)
+        self.assertEqual(store.text_calls, 1)
+
+    def test_empty_vector_hits_still_return_text_hits(self) -> None:
+        store = _scripted_store(vector_ids=[])
+        retriever = Retriever(_hybrid_settings(True, top_k=1), store=store, llm=_FixedEmbedder())
+        hits = retriever.retrieve("Что такое АСКУЭ?")
+        self.assertEqual([hit.document for hit in hits], ["askue-body.md"])
+
+    def test_reranker_failure_keeps_the_rrf_order(self) -> None:
+        store = _scripted_store(vector_ids=["c", "a"])
+        settings = _hybrid_settings(True, top_k=3, reranker=True)
+        retriever = Retriever(settings, store=store, llm=_FixedEmbedder())
+        expected = [hit.document for hit in retriever.retrieve("Что такое АСКУЭ?")]
+        vector_only = Retriever(_hybrid_settings(False, top_k=3), store=store, llm=_FixedEmbedder())
+        consultant = Consultant(settings, retriever=retriever, llm=_BoomRerank())
+
+        result = consultant.answer("Что такое АСКУЭ?")
+
+        self.assertEqual(expected, ["askue.md", "news.md", "askue-body.md"])
+        self.assertNotEqual(expected, [hit.document for hit in vector_only.retrieve("Что такое АСКУЭ?")])
+        self.assertEqual([source.document for source in result.sources], expected)
+
+    def test_top_k_limits_the_fused_list(self) -> None:
+        chunks = [
+            StoredChunk(id=f"id-{index}", document=f"{index}.md", text=f"учёт вариант {index}")
+            for index in range(6)
+        ]
+        store = _ScriptedStore(chunks, vector_ids=[chunk.id for chunk in chunks])
+        retriever = Retriever(_hybrid_settings(True, top_k=3), store=store, llm=_FixedEmbedder())
+        hits = retriever.retrieve("учёт")
+        self.assertEqual(len(hits), 3)
+        self.assertEqual(len({hit.document for hit in hits}), 3)
+
+
 class RealArchiveTests(unittest.TestCase):
     def test_archive_chunks_stay_linked_to_files(self) -> None:
         archive = find_knowledge_base(Path("data"))
@@ -206,6 +355,138 @@ class RealArchiveTests(unittest.TestCase):
         self.assertGreaterEqual(len(chunks), len(documents))
         self.assertTrue(all(chunk.document in names and chunk.text for chunk in chunks))
         self.assertTrue(all(chunk.category for chunk in chunks))
+
+
+class _ScriptedStore:
+    def __init__(
+        self,
+        chunks: list[StoredChunk],
+        vector_ids: list[str],
+        *,
+        fail_text: bool = False,
+    ) -> None:
+        self.chunks = chunks
+        self.vector_ids = vector_ids
+        self.fail_text = fail_text
+        self.text_calls = 0
+
+    def count(self) -> int:
+        return len(self.chunks)
+
+    def titles(self) -> dict[str, str]:
+        return {chunk.document: chunk.title for chunk in self.chunks}
+
+    def search(self, vector: list[float], limit: int) -> list[VectorHit]:
+        del vector
+        by_id = {chunk.id: chunk for chunk in self.chunks}
+        hits: list[VectorHit] = []
+        for point_id in self.vector_ids:
+            chunk = by_id.get(point_id)
+            if chunk is None:
+                continue
+            hits.append(
+                VectorHit(
+                    document=chunk.document,
+                    snippet=chunk.text,
+                    score=1.0 - 0.01 * len(hits),
+                    title=chunk.title,
+                    point_id=chunk.id,
+                )
+            )
+            if len(hits) >= limit:
+                break
+        return hits
+
+    def iter_texts(self) -> list[StoredChunk]:
+        self.text_calls += 1
+        if self.fail_text:
+            raise VectorStoreError("текстовый индекс недоступен")
+        return list(self.chunks)
+
+
+class _FixedEmbedder:
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        return [[1.0, 0.0, 0.0] for _ in texts]
+
+    def close(self) -> None:
+        return None
+
+
+class _ExplodingEmbedder:
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        del texts
+        raise AssertionError("пустой запрос не должен обращаться к эмбеддингам")
+
+    def close(self) -> None:
+        return None
+
+
+class _BoomRerank:
+    def rerank(self, query: str, documents: list[str], top_n: int) -> list[int]:
+        del query, documents, top_n
+        raise LLMError("HTTP 503")
+
+    def complete(self, messages: list[dict[str, str]]) -> str:
+        del messages
+        return "Ответ после сбоя реранкера."
+
+    def close(self) -> None:
+        return None
+
+
+def _sample_chunks() -> list[StoredChunk]:
+    return [
+        StoredChunk(
+            id="askue",
+            document="askue.md",
+            text="Для интервального учёта электроэнергии нужен АСКУЭ.",
+        ),
+        StoredChunk(id="orem", document="orem.md", text="Выход на ОРЭМ под ключ."),
+        StoredChunk(
+            id="mercury",
+            document="mercury.md",
+            text="Счётчик Меркурий-230 передаёт показания.",
+        ),
+        StoredChunk(id="solar", document="solar.md", text="Солнечные панели на крыше."),
+        StoredChunk(id="english", document="english.md", text="The site uses smart metering."),
+        StoredChunk(id="repeated", document="repeated.md", text="учёт учёт учёт прибор"),
+        StoredChunk(id="once", document="once.md", text="учёт прибор прочий текст"),
+    ]
+
+
+def _scripted_store(*, vector_ids: list[str] | None = None, fail_text: bool = False) -> _ScriptedStore:
+    chunks = [
+        StoredChunk(id="solar", document="solar.md", text="Солнечные панели на крыше склада."),
+        StoredChunk(
+            id="a",
+            document="askue.md",
+            text="Облачная платформа собирает показания АСКУЭ каждый час.",
+        ),
+        StoredChunk(
+            id="b",
+            document="askue-body.md",
+            text="АСКУЭ АСКУЭ АСКУЭ интервальный учёт.",
+        ),
+        StoredChunk(id="c", document="news.md", text="Новости компании без приборов."),
+    ]
+    return _ScriptedStore(
+        chunks,
+        ["solar", "c"] if vector_ids is None else vector_ids,
+        fail_text=fail_text,
+    )
+
+
+def _fusion_hit(point_id: str, document: str, score: float) -> VectorHit:
+    return VectorHit(document=document, snippet=document, score=score, point_id=point_id)
+
+
+def _hybrid_settings(enabled: bool, *, top_k: int = 2, reranker: bool = False) -> Settings:
+    return replace(
+        _settings(Path(".")),
+        hybrid_search_enabled=enabled,
+        top_k=top_k,
+        reranker_model="Qwen/Qwen3-Reranker-8B" if reranker else "",
+    )
 
 
 class _AbbreviationEmbedder:

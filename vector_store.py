@@ -54,6 +54,19 @@ class VectorHit:
     category: str = ""
     title: str = ""
     headings: str = ""
+    point_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class StoredChunk:
+    """Текст фрагмента без вектора. Его достаточно для локального BM25."""
+
+    id: str
+    document: str
+    text: str
+    category: str = ""
+    title: str = ""
+    headings: str = ""
 
 
 class VectorStore(Protocol):
@@ -85,6 +98,9 @@ class VectorStore(Protocol):
 
     def titles(self) -> dict[str, str]:
         """Путь документа -> заголовок. Нужен, чтобы раскрыть аббревиатуру запроса."""
+
+    def iter_texts(self) -> list[StoredChunk]:
+        """Тексты уже сохранённых фрагментов. Векторы и эмбеддинги не читаются."""
 
 
 class LocalVectorStore:
@@ -157,6 +173,14 @@ class LocalVectorStore:
         for point in self._points.values():
             found.setdefault(point.document, point.title)
         return found
+
+    def iter_texts(self) -> list[StoredChunk]:
+        chunks: list[StoredChunk] = []
+        for point in self._points.values():
+            chunk = _stored_chunk(point.id, _payload(point))
+            if chunk is not None:
+                chunks.append(chunk)
+        return chunks
 
     def _load(self, path: Path) -> None:
         try:
@@ -358,6 +382,38 @@ class QdrantVectorStore:
         self._titles = found
         return dict(found)
 
+    def iter_texts(self) -> list[StoredChunk]:
+        """Прочитать payload без векторов. Схема коллекции не меняется."""
+        if self.vector_size() is None:
+            return []
+        found: list[StoredChunk] = []
+        offset: Any = None
+        while True:
+            payload: dict[str, Any] = {"limit": 256, "with_payload": True, "with_vector": False}
+            if offset is not None:
+                payload["offset"] = offset
+            body = self._request(
+                "POST",
+                f"/collections/{quote(self.collection)}/points/scroll",
+                payload,
+            )
+            result = body.get("result")
+            if not isinstance(result, dict) or not isinstance(result.get("points"), list):
+                raise VectorStoreError("Неизвестный формат прокрутки Qdrant")
+            for item in result["points"]:
+                if not isinstance(item, dict) or item.get("id") is None:
+                    continue
+                point_payload = item.get("payload")
+                if not isinstance(point_payload, dict):
+                    continue
+                chunk = _stored_chunk(str(item["id"]), point_payload)
+                if chunk is not None:
+                    found.append(chunk)
+            offset = result.get("next_page_offset")
+            if offset is None:
+                break
+        return found
+
     def _create(self, dimension: int) -> None:
         self._titles = None
         self._request(
@@ -475,6 +531,7 @@ def parse_search_hits(payload: dict[str, Any]) -> list[VectorHit]:
                 category=str(payload_item.get("category", "")),
                 title=str(payload_item.get("title", "")),
                 headings=str(payload_item.get("headings", "")),
+                point_id="" if item.get("id") is None else str(item["id"]),
             )
         )
     return hits
@@ -508,6 +565,21 @@ def _qdrant_point(point: IndexPoint) -> dict[str, Any]:
     }
 
 
+def _stored_chunk(point_id: str, payload: dict[str, Any]) -> StoredChunk | None:
+    text = payload.get("text")
+    document = payload.get("document")
+    if not isinstance(text, str) or not isinstance(document, str) or not text:
+        return None
+    return StoredChunk(
+        id=point_id,
+        document=document,
+        text=text,
+        category=str(payload.get("category", "")),
+        title=str(payload.get("title", "")),
+        headings=str(payload.get("headings", "")),
+    )
+
+
 def _payload(point: IndexPoint) -> dict[str, Any]:
     return {
         "document": point.document,
@@ -529,6 +601,7 @@ def _hit(point: IndexPoint, score: float) -> VectorHit:
         category=point.category,
         title=point.title,
         headings=point.headings,
+        point_id=point.id,
     )
 
 

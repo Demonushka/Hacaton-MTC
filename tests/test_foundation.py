@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import csv
 import os
 import re
 import sys
@@ -15,16 +16,38 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from config import AppMode, Settings, get_settings, load_settings  # noqa: E402
-from consultant import NOT_READY_ANSWER, Consultant  # noqa: E402
+from config import (  # noqa: E402
+    PLATFORM_EMBEDDING_MODEL,
+    AppMode,
+    Settings,
+    data_dir_was_set,
+    get_settings,
+    load_settings,
+)
+from consultant import (  # noqa: E402
+    GENERATION_FAILED_ANSWER,
+    NOT_READY_ANSWER,
+    SEARCH_FAILED_ANSWER,
+    ConsultationResult,
+    Consultant,
+)
 from dialog import latest_user_text, parse_question  # noqa: E402
 from dialog_history import DialogHistory  # noqa: E402
-from documents import load_knowledge_documents  # noqa: E402
+from documents import find_knowledge_base, load_knowledge_documents  # noqa: E402
 from leads import LeadStore, build_manager_summary  # noqa: E402
 from llm_client import LLMClient, parse_embeddings, parse_message_content, parse_rerank_indices  # noqa: E402
-from retrieval import RetrievedChunk  # noqa: E402
+from errors import LLMError, VectorStoreError  # noqa: E402
+from retrieval import Retriever, RetrievedChunk  # noqa: E402
+from vector_store import LocalVectorStore  # noqa: E402
 from prompts import build_messages  # noqa: E402
-from solution import build_rows, main, read_questions, write_submission  # noqa: E402
+from solution import (  # noqa: E402
+    build_rows,
+    find_questions,
+    index_available_knowledge,
+    main,
+    read_questions,
+    write_submission,
+)
 
 import scripts.package_submission as package_submission  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -147,6 +170,52 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(settings.embedder_api_key, "embed-token")
         self.assertEqual(settings.reranker_base_url, "http://rerank.internal/v1")
         self.assertEqual(settings.reranker_model, "reranker")
+        self.assertEqual(settings.embedding_model, PLATFORM_EMBEDDING_MODEL)
+
+    def test_missing_embedding_model_uses_platform_fallback(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "APP_ENV": "submission",
+                "LLM_BASE_URL": "http://platform.internal/v1",
+                "LLM_MODEL": "qwen",
+                "LLM_API_KEY": "token",
+                "EMB_MODEL": "",
+            },
+            clear=True,
+        ):
+            settings = load_settings(dotenv=False)
+
+        self.assertEqual(settings.embedding_model, "BAAI/bge-m3")
+        self.assertEqual(settings.embedding_base_url, "http://platform.internal/v1")
+        self.assertNotIn("gsk_", settings.embedding_model)
+        self.assertNotIn(settings.llm_api_key, settings.embedding_model)
+
+    def test_data_dir_flag_follows_the_environment(self) -> None:
+        with patch.dict(os.environ, {"APP_ENV": "submission", "DATA_DIR": "platform_data"}, clear=True):
+            self.assertTrue(data_dir_was_set())
+            self.assertEqual(load_settings(dotenv=False).data_dir, Path("platform_data"))
+        with patch.dict(os.environ, {"APP_ENV": "submission", "DATA_DIR": "DATA_DIR"}, clear=True):
+            self.assertFalse(data_dir_was_set())
+        with patch.dict(os.environ, {"APP_ENV": "submission"}, clear=True):
+            self.assertFalse(data_dir_was_set())
+            self.assertEqual(load_settings(dotenv=False).data_dir, Path("data"))
+
+    def test_hybrid_search_stays_off_until_enabled(self) -> None:
+        with patch.dict(os.environ, {"APP_ENV": "submission"}, clear=True):
+            self.assertFalse(load_settings(dotenv=False).hybrid_search_enabled)
+        with patch.dict(
+            os.environ,
+            {"APP_ENV": "submission", "HYBRID_SEARCH_ENABLED": "false"},
+            clear=True,
+        ):
+            self.assertFalse(load_settings(dotenv=False).hybrid_search_enabled)
+        with patch.dict(
+            os.environ,
+            {"APP_ENV": "submission", "HYBRID_SEARCH_ENABLED": "on"},
+            clear=True,
+        ):
+            self.assertTrue(load_settings(dotenv=False).hybrid_search_enabled)
 
 
 class DialogTests(unittest.TestCase):
@@ -212,8 +281,46 @@ class SubmissionContractTests(unittest.TestCase):
 
         self.assertTrue(written.startswith('"id","answer"\n'))
         self.assertIn('"7"', written)
-        self.assertIn("не подключён", written)
+        self.assertIn("техническая ошибка поиска", written)
+        self.assertNotIn("ничего не найдено", written)
         self.assertNotIn("\r\n", written)
+
+    def test_platform_archive_is_indexed_before_answers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            with zipfile.ZipFile(data / "knowledge-base.zip", "w") as archive:
+                archive.writestr(
+                    "20-products/22-askue.md",
+                    "# Платформа учёта\n\nПриборы передают показания в облако.",
+                )
+            settings = _generation_settings(configured=True)
+            store = LocalVectorStore()
+            retriever = Retriever(settings, store=store, llm=_TinyEmbedder())
+            status = index_available_knowledge(retriever, data)
+            hits = retriever.retrieve("показания приборов")
+            retriever.close()
+
+        self.assertTrue(status.ready)
+        self.assertEqual(status.stored, store.count())
+        self.assertGreater(store.count(), 0)
+        self.assertTrue(hits)
+        self.assertTrue(hits[0].document.endswith("22-askue.md"))
+
+    def test_missing_archive_does_not_block_submission(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            previous = Path.cwd()
+            settings = _generation_settings(configured=True)
+            store = LocalVectorStore()
+            retriever = Retriever(settings, store=store, llm=_TinyEmbedder())
+            try:
+                os.chdir(root)
+                status = index_available_knowledge(retriever, root)
+            finally:
+                os.chdir(previous)
+                retriever.close()
+        self.assertFalse(status.ready)
+        self.assertEqual(store.count(), 0)
 
     def test_csv_writer_uses_lf(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -222,6 +329,192 @@ class SubmissionContractTests(unittest.TestCase):
             raw = path.read_bytes()
         self.assertNotIn(b"\r\n", raw)
         self.assertTrue(raw.endswith(b"\n"))
+
+    def test_explicit_data_dir_ignores_files_in_the_working_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "platform_data"
+            data.mkdir()
+            _write_questions(root / "questions.csv", "WRONG", "чужой вопрос")
+            _write_archive(root / "knowledge-base.zip", "99-decoy/decoy.md", "DECOY_ONLY_FACT")
+            _write_questions(data / "questions.csv", "9", "вопрос из DATA_DIR")
+            _write_archive(data / "knowledge-base.zip", "20-products/platform.md", "PLATFORM_ONLY_FACT")
+            previous = Path.cwd()
+            try:
+                os.chdir(root)
+                questions = find_questions(data, strict=True)
+                archive = find_knowledge_base(data, strict=True)
+                rows = read_questions(questions)
+                expected_archive = (data / "knowledge-base.zip").resolve()
+                (data / "questions.csv").unlink()
+                (data / "knowledge-base.zip").unlink()
+                with self.assertRaises(FileNotFoundError):
+                    find_questions(data, strict=True)
+                missing = find_knowledge_base(data, strict=True)
+            finally:
+                os.chdir(previous)
+
+        self.assertEqual(rows, [("9", "вопрос из DATA_DIR")])
+        self.assertEqual(archive, expected_archive)
+        self.assertIsNone(missing)
+
+    def test_unset_data_dir_still_finds_files_in_the_working_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty = root / "empty"
+            empty.mkdir()
+            _write_questions(root / "questions.csv", "4", "вопрос из текущего каталога")
+            _write_archive(root / "knowledge-base.zip", "10-energy/local.md", "LOCAL_ONLY_FACT")
+            previous = Path.cwd()
+            try:
+                os.chdir(root)
+                questions = find_questions(empty, strict=False)
+                archive = find_knowledge_base(empty, strict=False)
+                rows = read_questions(questions)
+                expected_archive = (root / "knowledge-base.zip").resolve()
+            finally:
+                os.chdir(previous)
+
+        self.assertEqual(rows, [("4", "вопрос из текущего каталога")])
+        self.assertEqual(archive, expected_archive)
+
+    def test_solution_csv_uses_only_the_explicit_data_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "platform_data"
+            data.mkdir()
+            _write_questions(root / "questions.csv", "WRONG", "чужой вопрос")
+            _write_questions(data / "questions.csv", "9", "вопрос платформы")
+            previous = Path.cwd()
+            with patch.dict(
+                os.environ,
+                {
+                    "APP_ENV": "submission",
+                    "DATA_DIR": str(data),
+                    "VECTOR_STORE": "local",
+                    "LLM_BASE_URL": "",
+                    "LLM_MODEL": "",
+                    "LLM_API_KEY": "",
+                },
+                clear=False,
+            ):
+                get_settings.cache_clear()
+                try:
+                    os.chdir(root)
+                    main()
+                    written_path = root / "submission.csv"
+                    raw = written_path.read_bytes()
+                    with written_path.open(encoding="utf-8", newline="") as handle:
+                        written = list(csv.DictReader(handle))
+                finally:
+                    os.chdir(previous)
+                    get_settings.cache_clear()
+
+        self.assertEqual([item["id"] for item in written], ["9"])
+        self.assertTrue(written[0]["answer"].strip())
+        self.assertNotIn("WRONG", raw.decode("utf-8"))
+        self.assertTrue(raw.decode("utf-8").startswith('"id","answer"\n'))
+        self.assertNotIn(b"\r\n", raw)
+
+    def test_embedding_connection_error_does_not_pretend_search_works(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            with zipfile.ZipFile(data / "knowledge-base.zip", "w") as archive:
+                archive.writestr("20-products/22-askue.md", "# Учёт\n\nПоказания приборов.")
+            settings = _generation_settings(configured=True)
+            store = LocalVectorStore()
+            retriever = Retriever(settings, store=store, llm=_BoomEmbedder())
+            llm = _RecordingLLM()
+            consultant = Consultant(settings, retriever=retriever, llm=llm)
+            status = index_available_knowledge(retriever, data)
+            result = consultant.answer("Что такое АСКУЭ?")
+            consultant.close()
+
+        self.assertFalse(status.ready)
+        self.assertEqual(store.count(), 0)
+        self.assertEqual(result.answer, SEARCH_FAILED_ANSWER)
+        self.assertIsNone(llm.messages)
+        self.assertNotIn("ничего не найдено", result.answer)
+        self.assertNotIn("руб", result.answer.lower())
+
+    def test_one_question_failure_keeps_the_rest_and_writes_every_id(self) -> None:
+        questions = [
+            ("1", "нормальный вопрос"),
+            ("2", "поиск-ошибка"),
+            ("3", "генерация-ошибка"),
+            ("4", "ещё нормальный вопрос"),
+        ]
+        consultant = Consultant(
+            _generation_settings(configured=True),
+            retriever=_SelectiveRetriever(),
+            llm=_SelectiveLLM(),
+        )
+        rows = build_rows(questions, lambda question: consultant.answer(question).answer)
+        consultant.close()
+
+        self.assertEqual([item_id for item_id, _ in rows], ["1", "2", "3", "4"])
+        self.assertEqual(rows[0][1], "Ответ по фрагменту базы.")
+        self.assertEqual(rows[1][1], SEARCH_FAILED_ANSWER)
+        self.assertEqual(rows[2][1], GENERATION_FAILED_ANSWER)
+        self.assertEqual(rows[3][1], 'Ответ с кавычкой "и" запятой, как в CSV.')
+        self.assertNotIn("ничего не найдено", rows[1][1])
+        self.assertNotEqual(rows[1][1], rows[2][1])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "submission.csv"
+            write_submission(path, rows)
+            raw = path.read_bytes()
+            with path.open(encoding="utf-8", newline="") as handle:
+                written = list(csv.DictReader(handle))
+
+        self.assertEqual(raw.decode("utf-8").splitlines()[0], '"id","answer"')
+        self.assertNotIn(b"\r\n", raw)
+        self.assertEqual(len(written), len(questions))
+        self.assertEqual([item["id"] for item in written], ["1", "2", "3", "4"])
+        self.assertTrue(all(item["answer"].strip() for item in written))
+        self.assertIn('кавычкой "и" запятой', written[3]["answer"])
+
+    def test_submission_survives_a_raised_question_and_matches_input_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            data.mkdir()
+            (data / "questions.csv").write_text(
+                "id,question\n1,первый\n2,сломан\n3,третий\n",
+                encoding="utf-8",
+            )
+            previous = Path.cwd()
+
+            def flaky(self: Consultant, question: str) -> ConsultationResult:
+                if "сломан" in question:
+                    raise VectorStoreError("сбой поиска", unavailable=True)
+                return ConsultationResult(answer="готовый ответ", sources=())
+
+            with patch.dict(
+                os.environ,
+                {"APP_ENV": "submission", "DATA_DIR": "data", "VECTOR_STORE": "local"},
+                clear=False,
+            ):
+                get_settings.cache_clear()
+                try:
+                    os.chdir(root)
+                    with patch.object(Consultant, "answer", flaky):
+                        main()
+                    written_path = root / "submission.csv"
+                    raw = written_path.read_bytes()
+                    with written_path.open(encoding="utf-8", newline="") as handle:
+                        written = list(csv.DictReader(handle))
+                finally:
+                    os.chdir(previous)
+                    get_settings.cache_clear()
+
+        self.assertEqual(len(written), 3)
+        self.assertEqual([item["id"] for item in written], ["1", "2", "3"])
+        self.assertEqual(written[0]["answer"], "готовый ответ")
+        self.assertEqual(written[1]["answer"], SEARCH_FAILED_ANSWER)
+        self.assertEqual(written[2]["answer"], "готовый ответ")
+        self.assertNotIn(b"\r\n", raw)
+        self.assertTrue(raw.decode("utf-8").startswith('"id","answer"\n'))
 
 
 class KnowledgeAndStorageTests(unittest.TestCase):
@@ -339,6 +632,170 @@ class GenerationTests(unittest.TestCase):
         result = consultant.answer("Сколько стоит платформа?")
         self.assertNotIn("руб", result.answer.lower())
         self.assertIn("не буду предполагать", result.answer)
+        self.assertEqual(result.answer, GENERATION_FAILED_ANSWER)
+
+    def test_empty_retrieval_is_not_reported_as_a_search_failure(self) -> None:
+        llm = _RecordingLLM()
+        consultant = Consultant(
+            _generation_settings(configured=True),
+            retriever=_EmptyRetriever(),
+            llm=llm,
+        )
+        result = consultant.answer("Есть ли такой тариф?")
+
+        self.assertNotEqual(result.answer, SEARCH_FAILED_ANSWER)
+        self.assertIsNotNone(llm.messages)
+        self.assertIn("ничего не найдено", llm.messages[1]["content"])
+
+    def test_reranker_reorders_fragments_before_generation(self) -> None:
+        retriever = _OrderingRetriever()
+        llm = _OrderingLLM([2, 0, 1])
+        consultant = Consultant(
+            _generation_settings(configured=True, reranker=True),
+            retriever=retriever,
+            llm=llm,
+        )
+        result = consultant.answer("Что передают приборы?")
+
+        self.assertEqual(retriever.queries, ["Что передают приборы?"])
+        self.assertEqual(llm.rerank_calls[0][0], "Что передают приборы?")
+        self.assertEqual(
+            llm.rerank_calls[0][1],
+            ["фрагмент A", "фрагмент B", "фрагмент C"],
+        )
+        self.assertEqual(llm.rerank_calls[0][2], 2)
+        self.assertEqual([source.document for source in result.sources], ["c.md", "a.md"])
+        content = llm.messages[1]["content"]
+        self.assertLess(content.index("фрагмент C"), content.index("фрагмент A"))
+        self.assertNotIn("фрагмент B", content)
+
+    def test_dialog_reranks_the_latest_user_turn(self) -> None:
+        llm = _OrderingLLM([1, 0])
+        consultant = Consultant(
+            _generation_settings(configured=True, reranker=True),
+            retriever=_OrderingRetriever(),
+            llm=llm,
+        )
+        consultant.answer(
+            "\n".join(
+                [
+                    "Пользователь: Хотим снизить счёт.",
+                    "Ассистент: Какая задача на объекте?",
+                    "Пользователь: Как показания помогают складу?",
+                ]
+            )
+        )
+        self.assertEqual(llm.rerank_calls[0][0], "Как показания помогают складу?")
+
+    def test_unset_reranker_keeps_vector_order(self) -> None:
+        llm = _OrderingLLM([2, 0])
+        consultant = Consultant(
+            _generation_settings(configured=True, reranker=False),
+            retriever=_OrderingRetriever(),
+            llm=llm,
+        )
+        result = consultant.answer("Что передают приборы?")
+
+        self.assertEqual(llm.rerank_calls, [])
+        self.assertEqual([source.document for source in result.sources], ["a.md", "b.md", "c.md"])
+        content = llm.messages[1]["content"]
+        self.assertLess(content.index("фрагмент A"), content.index("фрагмент B"))
+        self.assertLess(content.index("фрагмент B"), content.index("фрагмент C"))
+
+    def test_reranker_error_keeps_every_vector_hit(self) -> None:
+        llm = _OrderingLLM([2, 0], fail=True)
+        consultant = Consultant(
+            _generation_settings(configured=True, reranker=True),
+            retriever=_OrderingRetriever(),
+            llm=llm,
+        )
+        result = consultant.answer("Что передают приборы?")
+
+        self.assertEqual(result.answer, "Ответ по отобранным фрагментам.")
+        self.assertEqual([source.document for source in result.sources], ["a.md", "b.md", "c.md"])
+        content = llm.messages[1]["content"]
+        self.assertIn("фрагмент A", content)
+        self.assertIn("фрагмент B", content)
+        self.assertIn("фрагмент C", content)
+
+    def test_rerank_posts_the_documented_endpoint(self) -> None:
+        settings = _generation_settings(configured=True, reranker=True)
+        client = LLMClient(settings)
+        fake = _FakeHttp()
+        client._client = fake
+        indices = client.rerank("вопрос", ["первый", "второй"], 1)
+
+        self.assertEqual(indices, [1, 0])
+        self.assertEqual(fake.urls, ["http://rerank.example/v1/rerank"])
+        self.assertNotIn("chat/completions", fake.urls[0])
+        self.assertEqual(fake.payloads[0]["model"], "Qwen/Qwen3-Reranker-8B")
+        self.assertEqual(fake.payloads[0]["query"], "вопрос")
+        self.assertEqual(fake.payloads[0]["documents"], ["первый", "второй"])
+        self.assertEqual(fake.payloads[0]["top_n"], 1)
+        self.assertEqual(fake.headers[0]["Authorization"], "Bearer rerank-key")
+
+    def test_reranker_top_n_limits_context_without_emptying_it(self) -> None:
+        llm = _OrderingLLM([2, 0, 1])
+        consultant = Consultant(
+            _generation_settings(configured=True, reranker=True, reranker_top_n=1),
+            retriever=_OrderingRetriever(),
+            llm=llm,
+        )
+        result = consultant.answer("Что передают приборы?")
+
+        self.assertEqual(llm.rerank_calls[0][2], 1)
+        self.assertEqual([source.document for source in result.sources], ["c.md"])
+        self.assertIn("фрагмент C", llm.messages[1]["content"])
+        self.assertNotIn("фрагмент A", llm.messages[1]["content"])
+
+    def test_invalid_reranker_indices_keep_the_vector_context(self) -> None:
+        llm = _OrderingLLM([])
+        consultant = Consultant(
+            _generation_settings(configured=True, reranker=True),
+            retriever=_OrderingRetriever(),
+            llm=llm,
+        )
+        empty = consultant.answer("Что передают приборы?")
+        llm.rerank_calls.clear()
+        llm._indices = [-1, 99]
+        garbage = consultant.answer("Что передают приборы?")
+
+        for result in (empty, garbage):
+            self.assertEqual([source.document for source in result.sources], ["a.md", "b.md", "c.md"])
+            content = llm.messages[1]["content"]
+            self.assertIn("фрагмент A", content)
+            self.assertIn("фрагмент B", content)
+            self.assertIn("фрагмент C", content)
+
+    def test_reranker_http_and_json_failures_are_bounded(self) -> None:
+        settings = _generation_settings(configured=True, reranker=True)
+        client = LLMClient(settings)
+
+        server_error = _ScriptedHttp([_HttpResponse(500), _HttpResponse(500), _HttpResponse(503)])
+        client._client = server_error
+        with patch("llm_client.time.sleep") as slept:
+            with self.assertRaises(LLMError) as server_failure:
+                client.rerank("вопрос", ["первый", "второй"], 2)
+        self.assertEqual(server_error.calls, 3)
+        self.assertEqual(slept.call_count, 2)
+        self.assertIn("HTTP 503", str(server_failure.exception))
+
+        rejected = _ScriptedHttp([_HttpResponse(400, {"error": "bad"})])
+        client._client = rejected
+        with patch("llm_client.time.sleep") as slept:
+            with self.assertRaises(LLMError) as bad_request:
+                client.rerank("вопрос", ["первый", "второй"], 2)
+        self.assertEqual(rejected.calls, 1)
+        self.assertEqual(slept.call_count, 0)
+        self.assertIn("HTTP 400", str(bad_request.exception))
+
+        broken = _ScriptedHttp([_HttpResponse(200, broken=True)])
+        client._client = broken
+        with self.assertRaises(LLMError) as bad_json:
+            client.rerank("вопрос", ["первый", "второй"], 2)
+        self.assertEqual(broken.calls, 1)
+        self.assertIn("не JSON", str(bad_json.exception))
+        self.assertTrue(all(url.endswith("/rerank") for url in broken.urls))
 
     def test_chat_and_embeddings_use_different_hosts(self) -> None:
         settings = _generation_settings(configured=True)
@@ -354,6 +811,98 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(fake.payloads[1]["model"], "bge-m3")
         self.assertEqual(fake.headers[0]["Authorization"], "Bearer cloud-key")
         self.assertEqual(fake.headers[1]["Authorization"], "Bearer ollama")
+
+
+class _BoomEmbedder:
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        del texts
+        raise LLMError("Таймаут или сетевая ошибка при обращении к модели")
+
+    def close(self) -> None:
+        return None
+
+
+class _EmptyRetriever:
+    def retrieve(self, query: str) -> list[RetrievedChunk]:
+        del query
+        return []
+
+    def close(self) -> None:
+        return None
+
+
+class _SelectiveRetriever:
+    def retrieve(self, query: str) -> list[RetrievedChunk]:
+        if query == "поиск-ошибка":
+            raise VectorStoreError("сбой поиска", unavailable=True)
+        return [
+            RetrievedChunk(
+                document="20-products/22-askue.md",
+                snippet="Факт из базы.",
+                score=0.8,
+            )
+        ]
+
+    def close(self) -> None:
+        return None
+
+
+class _SelectiveLLM:
+    def complete(self, messages: list[dict[str, str]]) -> str:
+        content = messages[-1]["content"]
+        if "генерация-ошибка" in content:
+            raise LLMError("HTTP 500")
+        if "ещё нормальный" in content:
+            return 'Ответ с кавычкой "и" запятой, как в CSV.'
+        return "Ответ по фрагменту базы."
+
+    def close(self) -> None:
+        return None
+
+
+class _OrderingRetriever:
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+
+    def retrieve(self, query: str) -> list[RetrievedChunk]:
+        self.queries.append(query)
+        return [
+            RetrievedChunk(document="a.md", snippet="фрагмент A", score=0.9),
+            RetrievedChunk(document="b.md", snippet="фрагмент B", score=0.5),
+            RetrievedChunk(document="c.md", snippet="фрагмент C", score=0.1),
+        ]
+
+    def close(self) -> None:
+        return None
+
+
+class _OrderingLLM:
+    def __init__(self, indices: list[int], *, fail: bool = False) -> None:
+        self._indices = indices
+        self._fail = fail
+        self.rerank_calls: list[tuple[str, list[str], int]] = []
+        self.messages: list[dict[str, str]] | None = None
+
+    def rerank(self, query: str, documents: list[str], top_n: int) -> list[int]:
+        self.rerank_calls.append((query, list(documents), top_n))
+        if self._fail:
+            raise LLMError("HTTP 503")
+        return list(self._indices)
+
+    def complete(self, messages: list[dict[str, str]]) -> str:
+        self.messages = messages
+        return "Ответ по отобранным фрагментам."
+
+    def close(self) -> None:
+        return None
+
+
+class _TinyEmbedder:
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        return [[1.0, 0.2, 0.1] for _ in texts]
+
+    def close(self) -> None:
+        return None
 
 
 class _RecordingRetriever:
@@ -411,12 +960,42 @@ class _FakeHttp:
         self.payloads.append(json or {})
         if url.endswith("/embeddings"):
             body = {"data": [{"index": 0, "embedding": [0.1, 0.2]}]}
+        elif url.endswith("/rerank"):
+            body = {"results": [{"index": 1}, {"index": 0}]}
         else:
             body = {"choices": [{"message": {"content": "ответ"}}]}
         return _FakeResponse(body)
 
     def close(self) -> None:
         return None
+
+
+class _ScriptedHttp:
+    def __init__(self, responses: list[_HttpResponse]) -> None:
+        self._responses = list(responses)
+        self.calls = 0
+        self.urls: list[str] = []
+
+    def post(self, url: str, headers: dict | None = None, json: dict | None = None):
+        del headers, json
+        self.calls += 1
+        self.urls.append(url)
+        return self._responses.pop(0)
+
+    def close(self) -> None:
+        return None
+
+
+class _HttpResponse:
+    def __init__(self, status: int, body: dict | None = None, *, broken: bool = False) -> None:
+        self.status_code = status
+        self._body = body or {}
+        self._broken = broken
+
+    def json(self) -> dict:
+        if self._broken:
+            raise ValueError("не JSON")
+        return self._body
 
 
 class _FakeResponse:
@@ -428,7 +1007,12 @@ class _FakeResponse:
         return self._body
 
 
-def _generation_settings(*, configured: bool) -> Settings:
+def _generation_settings(
+    *,
+    configured: bool,
+    reranker: bool = False,
+    reranker_top_n: int = 2,
+) -> Settings:
     return Settings(
         mode=AppMode.DEVELOPMENT,
         data_dir=Path("data"),
@@ -437,16 +1021,16 @@ def _generation_settings(*, configured: bool) -> Settings:
         llm_api_key="cloud-key" if configured else "",
         embedding_base_url="http://127.0.0.1:11434/v1",
         embedder_api_key="ollama",
-        reranker_base_url="",
-        reranker_api_key="",
+        reranker_base_url="http://rerank.example/v1" if reranker else "",
+        reranker_api_key="rerank-key" if reranker else "",
         llm_model="cloud-model" if configured else "",
         embedding_model="bge-m3",
-        reranker_model="",
+        reranker_model="Qwen/Qwen3-Reranker-8B" if reranker else "",
         temperature=0.0,
         max_tokens=128,
         max_workers=1,
         top_k=8,
-        reranker_top_n=4,
+        reranker_top_n=reranker_top_n,
         chunker="common",
         request_timeout_seconds=5.0,
         vector_store="qdrant",
@@ -584,6 +1168,18 @@ def _import_closure(start: Path) -> set[str]:
                 modules = [node.module.split(".")[0]]
             pending.extend(modules)
     return seen
+
+
+def _write_questions(path: Path, item_id: str, question: str) -> None:
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["id", "question"])
+        writer.writerow([item_id, question])
+
+
+def _write_archive(path: Path, name: str, text: str) -> None:
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(name, text)
 
 
 if __name__ == "__main__":

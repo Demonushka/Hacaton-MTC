@@ -1,8 +1,10 @@
 """Оркестратор консультации.
 
-Один и тот же класс вызывают solution.py и веб-API. Сначала поиск
-по базе знаний, затем OpenAI-совместимая генерация по найденным
-фрагментам и истории диалога. Реранкер не вызывается.
+Один и тот же класс вызывают solution.py и веб-API. Сначала векторный
+поиск, затем необязательный реранкер по тем же фрагментам и исходному
+вопросу, затем генерация. Реранкер ходит на POST {адрес}/rerank, не на
+chat/completions. Если модель реранкера не задана или вызов не удался,
+остаётся порядок векторного поиска и ни один найденный фрагмент не теряется.
 """
 
 from __future__ import annotations
@@ -31,6 +33,14 @@ NOT_READY_ANSWER = (
 # Сбой уже настроенной модели тоже не заполняется фактами из памяти.
 GENERATION_FAILED_ANSWER = (
     "Сейчас не получилось сформировать ответ. "
+    "Я не буду предполагать характеристики, цены или возможности продуктов Energytool. "
+    "Если вопрос срочный, оставьте контакты — с вами свяжется специалист."
+)
+
+# Технический сбой поиска. Это не вывод, что в базе нет нужных сведений.
+SEARCH_FAILED_ANSWER = (
+    "Сейчас не получилось выполнить поиск по базе знаний. "
+    "Это техническая ошибка поиска, поэтому нельзя делать вывод о содержании базы. "
     "Я не буду предполагать характеристики, цены или возможности продуктов Energytool. "
     "Если вопрос срочный, оставьте контакты — с вами свяжется специалист."
 )
@@ -65,18 +75,80 @@ class Consultant:
         """
         turns = parse_question(question)
         query = latest_user_text(turns)
-        sources = tuple(self._retriever.retrieve(query))
+        try:
+            sources = tuple(self._retriever.retrieve(query))
+        except EnergytoolError as exc:
+            logger.warning("Поиск не выполнен: %s", _public_error(exc))
+            return ConsultationResult(answer=SEARCH_FAILED_ANSWER, sources=())
+        sources = self._rerank_sources(query, sources)
         if not self._settings.llm_configured:
             return ConsultationResult(answer=NOT_READY_ANSWER, sources=sources)
         messages = build_messages(turns, [_fragment_text(source) for source in sources])
         try:
             answer = self._llm.complete(messages)
         except EnergytoolError as exc:
-            logger.warning("Генерация ответа не выполнена: %s", exc)
+            logger.warning("Генерация ответа не выполнена: %s", _public_error(exc))
             return ConsultationResult(answer=GENERATION_FAILED_ANSWER, sources=sources)
         return ConsultationResult(answer=answer, sources=sources)
+
+    def _rerank_sources(
+        self,
+        query: str,
+        sources: tuple[RetrievedChunk, ...],
+    ) -> tuple[RetrievedChunk, ...]:
+        """Отобрать фрагменты реранкером. Сбой возвращает исходный список целиком."""
+        if len(sources) < 2 or not self._settings.reranker_model.strip():
+            return sources
+        try:
+            indices = self._llm.rerank(
+                query,
+                [source.snippet for source in sources],
+                self._settings.reranker_top_n,
+            )
+        except EnergytoolError as exc:
+            logger.warning(
+                "Реранкер недоступен, оставлен порядок векторного поиска: %s",
+                _public_error(exc),
+            )
+            return sources
+        selected = _apply_rerank(sources, indices, self._settings.reranker_top_n)
+        if not selected:
+            logger.warning("Реранкер не вернул пригодных индексов, оставлен порядок векторного поиска")
+            return sources
+        return tuple(selected)
+
+
+def _apply_rerank(
+    sources: tuple[RetrievedChunk, ...],
+    indices: list[int],
+    limit: int,
+) -> list[RetrievedChunk]:
+    """Взять фрагменты в порядке индексов реранкера, без повторов и чужих номеров."""
+    selected: list[RetrievedChunk] = []
+    seen: set[int] = set()
+    for index in indices:
+        if not isinstance(index, int) or isinstance(index, bool):
+            continue
+        if index < 0 or index >= len(sources) or index in seen:
+            continue
+        seen.add(index)
+        selected.append(sources[index])
+        if len(selected) >= limit:
+            break
+    return selected
 
 
 def _fragment_text(source: RetrievedChunk) -> str:
     """Текст фрагмента вместе с источником. Сам фрагмент уже содержит заголовки."""
     return f"Источник: {source.document}\n{source.snippet}"
+
+
+def _public_error(exc: EnergytoolError) -> str:
+    """Текст ошибки для журнала. Ключ API и длинный ответ сервиса не попадают в лог."""
+    text = " ".join(str(exc).split())
+    lowered = text.lower()
+    if any(marker in lowered for marker in ("bearer ", "gsk_", "api_key", "sk-")):
+        return f"{type(exc).__name__}: подробности скрыты"
+    if len(text) > 300:
+        return text[:300]
+    return text or type(exc).__name__

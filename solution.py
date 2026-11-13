@@ -18,23 +18,29 @@ import csv
 import logging
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
-from config import get_settings
-from consultant import Consultant
+from config import data_dir_was_set, get_settings
+from consultant import SEARCH_FAILED_ANSWER, Consultant
+from documents import find_knowledge_base, input_directories
 from logging_config import configure_logging
+from retrieval import Retriever
 
 logger = logging.getLogger(__name__)
 
 ANSWER_LIMIT = 10_000
 
 
-def find_questions(data_dir: Path) -> Path:
-    """Найти входной CSV. Платформа использует questions.csv, пример — ещё и train.csv."""
+def find_questions(data_dir: Path, *, strict: bool = False) -> Path:
+    """Найти входной CSV. Платформа использует questions.csv, пример — ещё и train.csv.
+
+    При явном DATA_DIR файл берётся только оттуда. Иначе сохраняется
+    прежний запасной поиск в текущем каталоге.
+    """
     names = ("questions.csv", "train.csv")
-    roots = [data_dir, Path.cwd() / data_dir, Path.cwd()]
     seen: set[Path] = set()
-    for root in roots:
+    for root in input_directories(data_dir, strict=strict):
         for name in names:
             candidate = (root / name).resolve()
             if candidate in seen:
@@ -42,10 +48,8 @@ def find_questions(data_dir: Path) -> Path:
             seen.add(candidate)
             if candidate.is_file():
                 return candidate
-    raise FileNotFoundError(
-        "Не найден questions.csv. Положите его в каталог DATA_DIR "
-        "(по умолчанию data/questions.csv)."
-    )
+    place = data_dir if strict else f"{data_dir} или текущий каталог"
+    raise FileNotFoundError(f"Не найден questions.csv. Ожидался файл в {place}.")
 
 
 def read_questions(path: Path) -> list[tuple[str, str]]:
@@ -81,8 +85,35 @@ def build_rows(
     questions: list[tuple[str, str]],
     answer_fn: Callable[[str], str],
 ) -> list[tuple[str, str]]:
-    """Посчитать ответы, сохранив исходные id и исходный порядок."""
-    return [(item_id, render_answer(answer_fn(question))) for item_id, question in questions]
+    """Посчитать ответы, сохранив исходные id и исходный порядок.
+
+    Сбой одного вопроса не останавливает остальные. Повторяющийся id
+    делает весь вход недействительным и не записывается частично.
+    """
+    seen: set[str] = set()
+    rows: list[tuple[str, str]] = []
+    for item_id, question in questions:
+        if item_id in seen:
+            raise ValueError("В questions.csv повторяются id")
+        seen.add(item_id)
+        rows.append((item_id, _answer_one(item_id, question, answer_fn)))
+    if len(rows) != len(questions):
+        raise ValueError("Число ответов не совпало с числом вопросов")
+    return rows
+
+
+def _answer_one(item_id: str, question: str, answer_fn: Callable[[str], str]) -> str:
+    """Вернуть непустую ячейку. Ошибка поиска не подменяется отказом «в базе нет»."""
+    try:
+        text = answer_fn(question)
+    except Exception as exc:
+        logger.warning("Вопрос id=%s не обработан: %s", item_id, _safe_detail(exc))
+        text = SEARCH_FAILED_ANSWER
+    try:
+        return render_answer(text)
+    except ValueError:
+        logger.warning("Вопрос id=%s вернул пустой ответ, записан технический ответ", item_id)
+        return render_answer(SEARCH_FAILED_ANSWER)
 
 
 def write_submission(path: Path, rows: list[tuple[str, str]]) -> None:
@@ -93,11 +124,87 @@ def write_submission(path: Path, rows: list[tuple[str, str]]) -> None:
         writer.writerows(rows)
 
 
+@dataclass(frozen=True, slots=True)
+class IndexStatus:
+    """Результат проверки индекса. ready=False запрещает выдавать пустой поиск за норму."""
+
+    ready: bool
+    documents: int
+    chunks: int
+    stored: int
+    dimension: int | None
+    detail: str
+
+
+def index_available_knowledge(
+    retriever: Retriever,
+    data_dir: Path,
+    *,
+    strict: bool = False,
+) -> IndexStatus:
+    """Проиндексировать архив платформы и проверить, что коллекция не пуста.
+
+    Ошибка индексации не останавливает запись submission.csv, но помечает
+    поиск недоступным. Дальше ответы называют техническую ошибку, а не
+    отсутствие сведений в базе.
+    """
+    model = retriever.embedding_model or "(не задана)"
+    archive = find_knowledge_base(data_dir, strict=strict)
+    if archive is None:
+        detail = f"архив базы знаний не найден в {data_dir}"
+        logger.error("Индексация не запускалась, модель эмбеддингов %s. %s", model, detail)
+        retriever.note_index_unavailable(detail)
+        return IndexStatus(False, 0, 0, 0, None, detail)
+    try:
+        report = retriever.index_details(archive)
+        stored = retriever.collection_size()
+    except Exception as exc:
+        detail = _safe_detail(exc)
+        logger.error("Индексация не выполнена, модель эмбеддингов %s: %s", model, detail)
+        retriever.note_index_unavailable(detail)
+        return IndexStatus(False, 0, 0, 0, None, detail)
+    if (
+        report.documents <= 0
+        or report.chunks <= 0
+        or report.stored <= 0
+        or stored <= 0
+        or stored != report.stored
+        or not report.dimension
+    ):
+        detail = (
+            f"коллекция недоступна или пуста: документов {report.documents}, "
+            f"фрагментов {report.chunks}, записано {report.stored}, "
+            f"в коллекции {stored}, размерность {report.dimension}"
+        )
+        logger.error("Индекс не готов, модель эмбеддингов %s. %s", model, detail)
+        retriever.note_index_unavailable(detail)
+        return IndexStatus(
+            False,
+            report.documents,
+            report.chunks,
+            stored,
+            report.dimension,
+            detail,
+        )
+    detail = "индекс готов"
+    logger.info(
+        "Индекс готов: документов %s, фрагментов %s, в коллекции %s, размерность %s, модель эмбеддингов %s",
+        report.documents,
+        report.chunks,
+        stored,
+        report.dimension,
+        model,
+    )
+    retriever.note_index_ready()
+    return IndexStatus(True, report.documents, report.chunks, stored, report.dimension, detail)
+
+
 def main() -> None:
     _configure_stdio()
     settings = get_settings()
     configure_logging(settings.log_level)
-    questions_path = find_questions(settings.data_dir)
+    strict_data_dir = data_dir_was_set()
+    questions_path = find_questions(settings.data_dir, strict=strict_data_dir)
     questions = read_questions(questions_path)
     logger.info(
         "Режим %s, вопросов: %s, параллельность пока не используется (MAX_WORKERS=%s)",
@@ -106,8 +213,21 @@ def main() -> None:
         settings.max_workers,
     )
 
-    consultant = Consultant(settings)
+    logger.info(
+        "Эмбеддинги: модель %s, адрес задан: %s",
+        settings.embedding_model or "(не задана)",
+        bool(settings.embedding_base_url),
+    )
+    retriever = Retriever(settings)
+    consultant = Consultant(settings, retriever=retriever)
     try:
+        status = index_available_knowledge(
+            retriever,
+            settings.data_dir,
+            strict=strict_data_dir,
+        )
+        if not status.ready:
+            logger.error("Поиск по базе недоступен: %s", status.detail)
         rows = build_rows(questions, lambda question: consultant.answer(question).answer)
     finally:
         consultant.close()
@@ -115,6 +235,17 @@ def main() -> None:
     output = Path.cwd() / "submission.csv"
     write_submission(output, rows)
     logger.info("Записан %s, строк: %s", output, len(rows))
+
+
+def _safe_detail(exc: BaseException) -> str:
+    """Короткий текст ошибки без ключа API и без тела ответа модели."""
+    text = " ".join(f"{type(exc).__name__}: {exc}".split())
+    lowered = text.lower()
+    if any(marker in lowered for marker in ("bearer ", "gsk_", "api_key", "sk-")):
+        return f"{type(exc).__name__}: подробности скрыты"
+    if len(text) > 300:
+        return text[:300]
+    return text
 
 
 def _configure_stdio() -> None:
