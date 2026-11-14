@@ -16,6 +16,7 @@ import logging
 import math
 import re
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -213,6 +214,24 @@ class Retriever:
         """
         vector = self._embed([expand_query(query, self._store.titles())])[0]
         return self._store.search(vector, self._settings.top_k)
+
+    def supplement_commercial_losses(
+        self,
+        query: str,
+        sources: Sequence[RetrievedChunk],
+    ) -> list[RetrievedChunk]:
+        """Добавить недостающие ограничения продукта, не трогая уже найденное.
+
+        Срабатывает только на вопросе о коммерческих потерях и только для
+        условий, которых нет в текущем контексте. Число результатов TOP_K
+        не меняется: фрагменты дописываются следом.
+        """
+        try:
+            stored = self._store.iter_texts()
+        except Exception as exc:
+            logger.warning("Дополнение по коммерческим потерям недоступно: %s", exc)
+            return []
+        return commercial_loss_supplements(query, sources, stored)
 
     def index_knowledge_base(self, path: Path) -> int:
         """Построить или обновить индекс и вернуть число хранимых фрагментов."""
@@ -421,6 +440,118 @@ def reciprocal_rank_fusion(
         )
         for key in ordered[:limit]
     ]
+
+
+_LOSS_TOPIC = re.compile(r"коммерческ\w*\s+потер|хищен", re.IGNORECASE)
+_INDUSTRY_HEADING = "не подходит промышленным"
+_SALES_HEADING = "не подходит энергосбытовым"
+_MAX_LOSS_SUPPLEMENTS = 3
+
+
+def is_commercial_loss_question(text: str) -> bool:
+    """Вопрос о продукте поиска коммерческих потерь, а не о смежной теме."""
+    return _LOSS_TOPIC.search(_fold(text)) is not None
+
+
+def loss_conditions_in(text: str) -> set[str]:
+    """Какие ограничения применимости уже есть в одном фрагменте."""
+    folded = _fold(text)
+    found: set[str] = set()
+    if "не подходит промышленным" in folded or "нет задачи искать хищения" in folded:
+        found.add("industry")
+    if (
+        "не подходит энергосбытов" in folded
+        or "энергосбытовым компаниям не предлагается" in folded
+        or "без сетевых организаций" in folded
+    ):
+        found.add("sales")
+    if "на балансе" in folded and "сетев" in folded:
+        found.add("exception")
+    return found
+
+
+def commercial_loss_supplements(
+    query: str,
+    sources: Sequence[RetrievedChunk],
+    stored: Sequence[StoredChunk],
+) -> list[RetrievedChunk]:
+    """Вернуть только недостающие фрагменты ограничений.
+
+    Пустой список значит, что вопрос не об этом продукте или условия уже
+    переданы. Исходная выдача не заменяется и не обрезается.
+    """
+    if not is_commercial_loss_question(query):
+        return []
+    present: set[str] = set()
+    seen = set()
+    for source in sources:
+        present |= loss_conditions_in(f"{source.headings}\n{source.snippet}")
+        seen.add(_fragment_key(source.document, source.headings, source.snippet))
+    needed = {"industry", "sales", "exception"} - present
+    if not needed:
+        logger.info("Коммерческие потери: ограничения уже в контексте, дополнение не нужно")
+        return []
+
+    industry = _loss_chunk_by_heading(stored, _INDUSTRY_HEADING)
+    sales = _loss_chunk_by_heading(stored, _SALES_HEADING)
+    added: list[RetrievedChunk] = []
+    if "industry" in needed:
+        _append_loss_chunk(added, seen, industry, "ограничение для промышленности")
+    if "sales" in needed or "exception" in needed:
+        _append_loss_chunk(added, seen, sales, "ограничение для энергосбыта и исключение про баланс")
+    if not added:
+        logger.warning(
+            "Коммерческие потери: не найдены фрагменты для условий %s",
+            ", ".join(sorted(needed)),
+        )
+        return []
+    logger.info(
+        "Коммерческие потери: добавлены фрагменты %s",
+        [chunk.headings for chunk in added],
+    )
+    return added[:_MAX_LOSS_SUPPLEMENTS]
+
+
+def _append_loss_chunk(
+    added: list[RetrievedChunk],
+    seen: set[str],
+    chunk: StoredChunk | None,
+    label: str,
+) -> None:
+    if chunk is None:
+        logger.warning("Коммерческие потери: в базе нет фрагмента «%s»", label)
+        return
+    key = _fragment_key(chunk.document, chunk.headings, chunk.text)
+    if key in seen:
+        logger.info("Коммерческие потери: фрагмент «%s» уже в контексте", chunk.headings)
+        return
+    seen.add(key)
+    added.append(
+        RetrievedChunk(
+            document=chunk.document,
+            snippet=chunk.text,
+            score=None,
+            category=chunk.category,
+            title=chunk.title,
+            headings=chunk.headings,
+        )
+    )
+
+
+def _loss_chunk_by_heading(stored: Sequence[StoredChunk], marker: str) -> StoredChunk | None:
+    folded_marker = _fold(marker)
+    for chunk in stored:
+        if folded_marker in _fold(chunk.headings):
+            return chunk
+    return None
+
+
+def _fragment_key(document: str, headings: str, text: str) -> str:
+    return _fold(f"{document}\n{headings}\n{text}")
+
+
+def _fold(text: str) -> str:
+    return text.lower().replace("ё", "е")
 
 
 def _hit_key(hit: VectorHit) -> str:

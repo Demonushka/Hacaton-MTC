@@ -1,0 +1,224 @@
+"""Правила промпта и адресное дополнение ограничений коммерческих потерь."""
+
+from __future__ import annotations
+
+import unittest
+
+from consultant import Consultant
+from prompts import SYSTEM_PROMPT
+from retrieval import (
+    RetrievedChunk,
+    commercial_loss_supplements,
+    is_commercial_loss_question,
+)
+from vector_store import StoredChunk
+
+
+INDUSTRY = StoredChunk(
+    id="industry",
+    document="20-products/24-losses.md",
+    text=(
+        "Поиск коммерческих потерь электроэнергии / Кому подходит / "
+        "Не подходит промышленным потребителям\n\n"
+        "У промышленного предприятия нет задачи искать хищения у абонентов."
+    ),
+    title="Поиск коммерческих потерь электроэнергии",
+    headings=(
+        "Поиск коммерческих потерь электроэнергии / Кому подходит / "
+        "Не подходит промышленным потребителям"
+    ),
+)
+SALES = StoredChunk(
+    id="sales",
+    document="20-products/24-losses.md",
+    text=(
+        "Поиск коммерческих потерь электроэнергии / Кому подходит / "
+        "Не подходит энергосбытовым компаниям\n\n"
+        "Исключение возможно, если у сбытовой компании есть сетевые "
+        "организации на балансе."
+    ),
+    title="Поиск коммерческих потерь электроэнергии",
+    headings=(
+        "Поиск коммерческих потерь электроэнергии / Кому подходит / "
+        "Не подходит энергосбытовым компаниям"
+    ),
+)
+GENERAL = "Может ли Energytool выявлять коммерческие потери электроэнергии?"
+
+
+class PromptGuardTests(unittest.TestCase):
+    def test_prompt_checks_market_ranges_without_inventing_prices(self) -> None:
+        self.assertIn("Менее 750 кВт", SYSTEM_PROMPT)
+        self.assertIn("От 750 кВт до 20 МВт", SYSTEM_PROMPT)
+        self.assertIn("От 20 МВт", SYSTEM_PROMPT)
+        self.assertIn("не напрямую", SYSTEM_PROMPT)
+        self.assertIn("ниже 20 МВт", SYSTEM_PROMPT)
+        self.assertIn("1 млн кВт·ч в месяц не является формальным порогом допуска", SYSTEM_PROMPT)
+        self.assertNotIn("руб", SYSTEM_PROMPT.lower())
+
+    def test_prompt_rejects_false_precision_and_unconditional_fit(self) -> None:
+        self.assertIn("точной цифрой", SYSTEM_PROMPT)
+        self.assertIn("точной стоимостью", SYSTEM_PROMPT)
+        self.assertIn("точным расчётом", SYSTEM_PROMPT)
+        self.assertIn("индивидуальной сметой", SYSTEM_PROMPT)
+        self.assertIn("подготовит оценку", SYSTEM_PROMPT)
+        self.assertIn("несколько тысяч счётчиков", SYSTEM_PROMPT.lower())
+        self.assertIn("на балансе", SYSTEM_PROMPT)
+        self.assertIn("не утверждай, что продукт подходит", SYSTEM_PROMPT)
+
+
+class LossSupplementTests(unittest.TestCase):
+    def test_general_question_receives_only_missing_limits(self) -> None:
+        original = _chunk("20-products/24-losses.md", "Что это", "Платформа ищет вероятные точки.")
+        added = commercial_loss_supplements(GENERAL, [original], [INDUSTRY, SALES])
+
+        self.assertEqual([item.headings for item in added], [INDUSTRY.headings, SALES.headings])
+        combined = [original, *added]
+        self.assertIs(combined[0], original)
+        self.assertTrue(_has(combined, "industry"))
+        self.assertTrue(_has(combined, "sales"))
+        self.assertTrue(_has(combined, "exception"))
+
+    def test_present_limits_are_not_duplicated(self) -> None:
+        sources = [
+            _chunk("a.md", INDUSTRY.headings, INDUSTRY.text),
+            _chunk("b.md", SALES.headings, SALES.text),
+        ]
+        added = commercial_loss_supplements(GENERAL, sources, [INDUSTRY, SALES])
+        self.assertEqual(added, [])
+
+    def test_sales_exception_is_added_when_only_industry_is_present(self) -> None:
+        sources = [_chunk("a.md", INDUSTRY.headings, INDUSTRY.text)]
+        added = commercial_loss_supplements(
+            "Как ваше решение помогает находить хищения электроэнергии?",
+            sources,
+            [INDUSTRY, SALES],
+        )
+        self.assertEqual([item.headings for item in added], [SALES.headings])
+
+    def test_other_topics_keep_the_original_context(self) -> None:
+        original = [_chunk("faq.md", "Что такое ГТП", "Группа точек поставки.")]
+        for question in (
+            "Что такое ГТП?",
+            "Как работает АСКУЭ?",
+            "Расскажите про вашу компанию.",
+            "У нас 5 МВт. Можем ли мы стать прямым участником?",
+            "Сколько стоит солнечная станция на 15 кВт?",
+        ):
+            self.assertFalse(is_commercial_loss_question(question))
+            self.assertEqual(
+                commercial_loss_supplements(question, original, [INDUSTRY, SALES]),
+                [],
+            )
+
+    def test_meter_count_question_does_not_replace_search_hits(self) -> None:
+        original = _chunk("map.md", "Карта продуктов", "Есть продукт поиска потерь.")
+        added = commercial_loss_supplements(
+            "Подходит ли поиск коммерческих потерь для организации с несколькими тысячами счётчиков?",
+            [original],
+            [INDUSTRY, SALES],
+        )
+        self.assertEqual(added[0].document, INDUSTRY.document)
+        self.assertNotEqual(added[0].snippet, original.snippet)
+
+    def test_missing_library_fragment_does_not_invent_text(self) -> None:
+        added = commercial_loss_supplements(GENERAL, [], [])
+        self.assertEqual(added, [])
+
+
+class ConsultantSupplementTests(unittest.TestCase):
+    def test_added_limits_follow_the_retrieved_fragments(self) -> None:
+        retriever = _LossRetriever()
+        llm = _CaptureLLM()
+        consultant = Consultant(_settings(), retriever=retriever, llm=llm)
+
+        consultant.answer(GENERAL)
+
+        content = llm.messages[1]["content"]
+        self.assertLess(
+            content.index("Платформа ищет вероятные точки."),
+            content.index("Не подходит промышленным"),
+        )
+        self.assertIn("Не подходит энергосбытовым", content)
+        self.assertIn("сетевые организации на балансе", content)
+        self.assertEqual(len(retriever.queries), 1)
+
+
+def _chunk(document: str, headings: str, snippet: str) -> RetrievedChunk:
+    return RetrievedChunk(document=document, snippet=snippet, score=0.5, headings=headings)
+
+
+def _has(chunks: list[RetrievedChunk], condition: str) -> bool:
+    from retrieval import loss_conditions_in
+
+    found: set[str] = set()
+    for chunk in chunks:
+        found |= loss_conditions_in(f"{chunk.headings}\n{chunk.snippet}")
+    return condition in found
+
+
+class _LossRetriever:
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+
+    def retrieve(self, query: str) -> list[RetrievedChunk]:
+        self.queries.append(query)
+        return [_chunk("20-products/24-losses.md", "Что это", "Платформа ищет вероятные точки.")]
+
+    def supplement_commercial_losses(
+        self,
+        query: str,
+        sources: list[RetrievedChunk],
+    ) -> list[RetrievedChunk]:
+        return commercial_loss_supplements(query, sources, [INDUSTRY, SALES])
+
+    def close(self) -> None:
+        return None
+
+
+class _CaptureLLM:
+    def __init__(self) -> None:
+        self.messages: list[dict[str, str]] | None = None
+
+    def complete(self, messages: list[dict[str, str]]) -> str:
+        self.messages = messages
+        return "Ответ по фрагментам."
+
+    def close(self) -> None:
+        return None
+
+
+def _settings():
+    from config import AppMode, Settings
+    from pathlib import Path
+
+    return Settings(
+        mode=AppMode.DEVELOPMENT,
+        data_dir=Path("."),
+        sqlite_path=Path("energytool.db"),
+        llm_base_url="http://llm.example/v1",
+        llm_api_key="test-key",
+        embedding_base_url="http://embed.example/v1",
+        embedder_api_key="embed-key",
+        reranker_base_url="",
+        reranker_api_key="",
+        llm_model="test-model",
+        embedding_model="bge-m3",
+        reranker_model="",
+        temperature=0.0,
+        max_tokens=1024,
+        max_workers=1,
+        top_k=8,
+        reranker_top_n=4,
+        chunker="common",
+        request_timeout_seconds=5.0,
+        vector_store="local",
+        qdrant_url="",
+        qdrant_collection="",
+        log_level="WARNING",
+        hybrid_search_enabled=False,
+    )
+
+
+if __name__ == "__main__":
+    unittest.main()

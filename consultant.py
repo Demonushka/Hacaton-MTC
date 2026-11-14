@@ -95,6 +95,7 @@ class Consultant:
             logger.warning("Поиск не выполнен: %s", _public_error(exc))
             return ConsultationResult(answer=SEARCH_FAILED_ANSWER, sources=())
         sources = self._rerank_sources(query, sources)
+        sources = self._supplement_sources(query, sources)
         if not self._settings.llm_configured:
             return ConsultationResult(answer=NOT_READY_ANSWER, sources=sources)
         messages = build_messages(turns, [_fragment_text(source) for source in sources])
@@ -116,6 +117,24 @@ class Consultant:
             end = getattr(owner, "end_question", None)
             if callable(end):
                 end()
+
+    def _supplement_sources(
+        self,
+        query: str,
+        sources: tuple[RetrievedChunk, ...],
+    ) -> tuple[RetrievedChunk, ...]:
+        """Дописать ограничения коммерческих потерь после реранкера.
+
+        Реранкер уже отработал и не может отрезать добавленное. Исходные
+        фрагменты остаются на своих местах.
+        """
+        supplement = getattr(self._retriever, "supplement_commercial_losses", None)
+        if not callable(supplement):
+            return sources
+        added = tuple(supplement(query, sources))
+        if not added:
+            return sources
+        return sources + added
 
     def _rerank_sources(
         self,
