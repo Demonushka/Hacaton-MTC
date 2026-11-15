@@ -1,13 +1,31 @@
-export default function LeadForm({ contact, onChange, onSubmit, disabled, summary, error }) {
+const LEAD_COPY = {
+  "dead-end": {
+    title: "Нужна помощь специалиста",
+    text: "В базе нет нужного факта, поэтому ответ дальше не собрать. Оставьте контакты, и специалист продолжит этот диалог.",
+  },
+  handoff: {
+    title: "Связь со специалистом",
+    text: "Консультант предложил связать вас со специалистом. Оставьте ФИО, телефон и компанию.",
+  },
+  accepted: {
+    title: "Связь со специалистом",
+    text: "Оставьте ФИО, телефон и компанию, и специалист продолжит этот диалог.",
+  },
+};
+
+export default function LeadForm({ contact, onChange, onSubmit, disabled, summary, error, reason }) {
   function update(field) {
     return (event) => onChange({ ...contact, [field]: event.target.value });
   }
+  const copy = LEAD_COPY[reason] || {
+    title: "Передать диалог специалисту",
+    text: "Оставьте ФИО, телефон и компанию. К заявке приложится резюме этого разговора.",
+  };
 
   return (
     <form className="lead-form" onSubmit={onSubmit}>
-      <p className="message-role">Energytool</p>
-      <h2>Передать диалог специалисту</h2>
-      <p>Оставьте ФИО, телефон и компанию. К заявке приложится резюме этого разговора.</p>
+      <h2>{copy.title}</h2>
+      <p>{copy.text}</p>
       <label>
         ФИО
         <input aria-label="ФИО" required value={contact.full_name} onChange={update("full_name")} />

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from consultant import Consultant
+from consultant import Consultant, hold_back_price_total
 from prompts import SYSTEM_PROMPT
 from retrieval import (
     RetrievedChunk,
@@ -58,9 +58,15 @@ class PromptGuardTests(unittest.TestCase):
 
     def test_prompt_rejects_false_precision_and_unconditional_fit(self) -> None:
         self.assertNotIn("Не обещай точную стоимость до обследования", SYSTEM_PROMPT)
+        self.assertNotIn("итоговой стоимостью", SYSTEM_PROMPT)
+        self.assertNotIn("итоговая стоимость", SYSTEM_PROMPT)
         self.assertIn("точная цифра", SYSTEM_PROMPT)
         self.assertIn("точная стоимость", SYSTEM_PROMPT)
+        self.assertIn("точная оценка", SYSTEM_PROMPT)
+        self.assertIn("точная сумма", SYSTEM_PROMPT)
         self.assertIn("точный расчёт", SYSTEM_PROMPT)
+        self.assertIn("индикативная ставка", SYSTEM_PROMPT)
+        self.assertIn("счета за другие периоды", SYSTEM_PROMPT)
         self.assertIn("итоговая цифра", SYSTEM_PROMPT)
         self.assertIn("смета", SYSTEM_PROMPT)
         self.assertIn("около N млн", SYSTEM_PROMPT)
@@ -132,6 +138,89 @@ class LossSupplementTests(unittest.TestCase):
         self.assertEqual(added, [])
 
 
+PRICE_QUESTION = "Посчитайте, сколько стоит солнечная станция 100 кВт при 70 рублях за ватт."
+PRICE_ANSWER = (
+    "Ориентир «70 рублей за ватт» является индикативной ценой для типовой сетевой станции на кровле. "
+    "Итоговая стоимость конкретного объекта зависит от мощности, поэтому она определяется только после обследования. "
+    "Для станции мощностью 100 кВт (100 000 Вт) расчёт по этому ориентиру даст сумму около 7 млн рублей. "
+    "Однако это не итоговая цифра, а лишь предварительная оценка. "
+    "Чтобы получить точную стоимость, специалист проведёт обследование и подготовит оценку. "
+    "Вы можете оставить заявку, чтобы начать этот процесс."
+)
+
+
+class PriceTotalGuardTests(unittest.TestCase):
+    def test_multiplied_rate_is_removed_and_orientation_stays(self) -> None:
+        answer = hold_back_price_total(PRICE_QUESTION, PRICE_ANSWER)
+
+        self.assertIn("70 рублей за ватт", answer)
+        self.assertIn("оставить заявку", answer)
+        self.assertNotIn("7 млн", answer)
+        self.assertNotIn("итоговая стоимость", answer.lower())
+        self.assertNotIn("итоговая цифра", answer.lower())
+        self.assertNotIn("предварительная оценка", answer.lower())
+        self.assertNotIn("точную стоимость", answer.lower())
+
+    def test_short_rate_spelling_is_also_held_back(self) -> None:
+        answer = hold_back_price_total(
+            "Станция 100 кВт при ориентире 70 руб./Вт.",
+            "Получается около 7 млн рублей.",
+        )
+        self.assertNotIn("7 млн", answer)
+        self.assertIn("Денежную сумму", answer)
+
+    def test_clean_price_answer_is_unchanged(self) -> None:
+        answer = "Ориентир «70 рублей за ватт» остаётся ориентиром. Специалист подготовит оценку."
+        self.assertEqual(hold_back_price_total(PRICE_QUESTION, answer), answer)
+
+    def test_station_dialog_drops_false_precision_and_keeps_orientation(self) -> None:
+        question = (
+            "Хотим снизить платёж за электроэнергию. Это склад, работает днём. "
+            "Кровля большая, смотрим станцию 100 кВт. Сколько она будет стоить?"
+        )
+        answer = (
+            "Ориентир около 70 рублей за ватт остаётся ориентиром. "
+            "Точную стоимость для вашего объекта 100 кВт назвать нельзя. "
+            "Чтобы получить точную оценку, пришлите счета за электроэнергию за два сопоставимых периода."
+        )
+
+        kept = hold_back_price_total(question, answer)
+
+        self.assertIn("70 рублей за ватт", kept)
+        self.assertNotIn("точную стоимость", kept.lower())
+        self.assertNotIn("точную оценку", kept.lower())
+        self.assertNotIn("сопоставим", kept.lower())
+
+    def test_fragment_estimate_stays_when_the_rate_is_not_multiplied(self) -> None:
+        question = "Сколько стоит солнечная станция на 15 кВт?"
+        answer = "Для станции 15 кВт во фрагменте указано около 1 млн руб. Это индикативная цена. Специалист подготовит оценку."
+        self.assertEqual(hold_back_price_total(question, answer), answer)
+
+    def test_other_questions_keep_their_wording(self) -> None:
+        answer = "АСКУЭ (автоматизированная система коммерческого учёта электроэнергии) собирает показания."
+        self.assertEqual(hold_back_price_total("Что такое АСКУЭ?", answer), answer)
+        market = "Прямое участие возможно от 20 МВт. Ориентир 1 млн кВт·ч в месяц порогом не является."
+        self.assertEqual(
+            hold_back_price_total("Хватает ли 5 мегаватт для прямого участия?", market),
+            market,
+        )
+        bills = "Пришлите счета за электроэнергию за два сопоставимых периода и присоединённую мощность."
+        self.assertEqual(
+            hold_back_price_total("Почему растёт счёт за электроэнергию?", bills),
+            bills,
+        )
+
+    def test_consultant_does_not_return_a_multiplied_total(self) -> None:
+        llm = _CaptureLLM(PRICE_ANSWER)
+        consultant = Consultant(_settings(), retriever=_LossRetriever(), llm=llm)
+
+        result = consultant.answer(PRICE_QUESTION)
+
+        self.assertEqual(llm.calls, 1)
+        self.assertNotIn("7 млн", result.answer)
+        self.assertIn("70 рублей за ватт", result.answer)
+
+
 class ConsultantSupplementTests(unittest.TestCase):
     def test_added_limits_follow_the_retrieved_fragments(self) -> None:
         retriever = _LossRetriever()
@@ -183,12 +272,15 @@ class _LossRetriever:
 
 
 class _CaptureLLM:
-    def __init__(self) -> None:
+    def __init__(self, answer: str = "Ответ по фрагментам.") -> None:
         self.messages: list[dict[str, str]] | None = None
+        self.answer = answer
+        self.calls = 0
 
     def complete(self, messages: list[dict[str, str]]) -> str:
+        self.calls += 1
         self.messages = messages
-        return "Ответ по фрагментам."
+        return self.answer
 
     def close(self) -> None:
         return None

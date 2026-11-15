@@ -10,6 +10,7 @@ chat/completions. Если модель реранкера не задана и�
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 
 from config import Settings
@@ -43,6 +44,13 @@ SEARCH_FAILED_ANSWER = (
     "Это техническая ошибка поиска, поэтому нельзя делать вывод о содержании базы. "
     "Я не буду предполагать характеристики, цены или возможности продуктов Energytool. "
     "Если вопрос срочный, оставьте контакты — с вами свяжется специалист."
+)
+
+# Вопрос просил умножить ставку на мощность, а ответ это сделал или назвал сумму
+# точной. Наружу уходит текст без такого расчёта, без нового обращения к модели.
+PRICE_TOTAL_HELD_ANSWER = (
+    "Ориентир из материалов остаётся ориентиром. "
+    "Денежную сумму для объекта по ставке и мощности я не называю."
 )
 
 
@@ -104,7 +112,7 @@ class Consultant:
         except EnergytoolError as exc:
             logger.warning("Генерация ответа не выполнена: %s", _public_error(exc))
             return ConsultationResult(answer=GENERATION_FAILED_ANSWER, sources=sources)
-        return ConsultationResult(answer=answer, sources=sources)
+        return ConsultationResult(answer=hold_back_price_total(question, answer), sources=sources)
 
     def _begin_question_limit(self) -> None:
         for owner in (self._llm, self._retriever):
@@ -186,6 +194,78 @@ def _apply_rerank(
 def _fragment_text(source: RetrievedChunk) -> str:
     """Текст фрагмента вместе с источником. Сам фрагмент уже содержит заголовки."""
     return f"Источник: {source.document}\n{source.snippet}"
+
+
+_RATE_PER_WATT = re.compile(
+    r"руб\.?\w*\s*(?:/|за)\s*(?:ватт|вт)\b",
+    re.IGNORECASE,
+)
+_POWER = re.compile(r"\d[\d\s\u00a0]*(?:квт|мвт)\b", re.IGNORECASE)
+_FALSE_PRECISION = re.compile(
+    r"точн\w+\s+(?:стоимост\w+|оценк\w+|сумм\w+|расч[её]т\w*|цифр\w+)"
+    r"|итого\w+\s+(?:цифр\w+|стоимост\w+|сумм\w+)"
+    r"|(?<![\w])смет\w*(?![\w])",
+    re.IGNORECASE,
+)
+_PRICE_TOTAL = re.compile(
+    _FALSE_PRECISION.pattern
+    + r"|предварительн\w+\s+оценк\w+"
+    r"|млн|миллион"
+    r"|(?<!\d)(?:\d{1,3}(?:[\s\u00a0]\d{3})+|\d{4,})(?:[.,]\d+)?\s*руб",
+    re.IGNORECASE,
+)
+_STATION_COST = re.compile(
+    r"(?:солнеч\w*|станц\w*).{0,180}(?:стоит\w*|стоим\w*|цен\w*|ориентир)"
+    r"|(?:стоит\w*|стоим\w*|ориентир\w*(?:\s+\w+){0,2}\s+цен\w*).{0,180}(?:солнеч\w*|станц\w*)",
+    re.IGNORECASE | re.DOTALL,
+)
+_OFFTOPIC_BILLS = re.compile(
+    r"сопоставим\w+\s+период|счета\s+за\s+электроэнерг",
+    re.IGNORECASE,
+)
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def asks_rate_times_power(question: str) -> bool:
+    """Вопрос одновременно называет ставку за ватт и мощность объекта."""
+    return _RATE_PER_WATT.search(question) is not None and _POWER.search(question) is not None
+
+
+def asks_station_cost(question: str) -> bool:
+    """Вопрос о стоимости солнечной станции, даже без ставки в тексте клиента."""
+    return _STATION_COST.search(question) is not None
+
+
+def _price_sentence_blocked(question: str, sentence: str) -> bool:
+    """Сумма из ставки блокируется только вместе со ставкой. Ложная точность блокируется на любом вопросе о станции."""
+    if asks_rate_times_power(question) and _PRICE_TOTAL.search(sentence):
+        return True
+    if asks_station_cost(question) and (
+        _FALSE_PRECISION.search(sentence) or _OFFTOPIC_BILLS.search(sentence)
+    ):
+        return True
+    return False
+
+
+def hold_back_price_total(question: str, answer: str) -> str:
+    """Убрать посчитанную сумму и ложную точность до выдачи ответа.
+
+    Ориентир из фрагмента остаётся. Отдельного запроса к модели нет.
+    Вопросы не о стоимости станции не меняются.
+    """
+    if not _price_sentence_blocked(question, answer):
+        return answer
+    kept = [
+        piece.strip()
+        for piece in _SENTENCE_BREAK.split(answer)
+        if piece.strip() and not _price_sentence_blocked(question, piece)
+    ]
+    cleaned = " ".join(kept).strip()
+    if cleaned:
+        logger.info("Из ответа убраны сумма или ложная точность по стоимости станции")
+        return cleaned
+    logger.info("Ответ о стоимости станции заменён целиком")
+    return PRICE_TOTAL_HELD_ANSWER
 
 
 def _public_error(exc: EnergytoolError) -> str:

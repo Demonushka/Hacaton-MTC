@@ -384,6 +384,50 @@ a {
   padding-bottom: 12px;
 }
 
+.turn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(100%, 720px);
+}
+
+.turn.user {
+  align-self: flex-end;
+}
+
+.turn.assistant {
+  align-self: flex-start;
+}
+
+.turn-message {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.turn .message {
+  max-width: min(100%, 680px);
+  align-self: auto;
+}
+
+.lead-peek {
+  flex: none;
+  margin-top: 14px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid #e2e5ea;
+  border-radius: 999px;
+  background: #fff;
+  color: #6b7280;
+  font-size: 12px;
+}
+
+.lead-peek:hover {
+  border-color: #ff0032;
+  color: #ff0032;
+}
+
 .message {
   max-width: min(100%, 680px);
   padding: 14px 16px;
@@ -565,13 +609,13 @@ a {
 .lead-form {
   display: flex;
   flex-direction: column;
-  align-self: flex-start;
+  align-self: stretch;
   gap: 10px;
   width: min(100%, 680px);
   padding: 14px 16px;
   border: 1px solid #eceef2;
   border-radius: 16px;
-  background: #fff;
+  background: #f7f8fa;
 }
 
 .lead-form h2 {

@@ -6,6 +6,36 @@ import InfoPanel from "./components/InfoPanel";
 import Sidebar from "./components/Sidebar";
 
 const EMPTY_CONTACT = { full_name: "", phone: "", company: "" };
+const SESSION_KEY = "energytool-session";
+
+let restoreTask;
+
+function restoreSession() {
+  if (!restoreTask) {
+    restoreTask = (async () => {
+      let list = await request("/api/sessions");
+      const stored = sessionStorage.getItem(SESSION_KEY);
+      const known = list.find((item) => item.id === stored);
+      if (known) {
+        return { list, id: known.id };
+      }
+      const empty = list.find((item) => item.message_count === 0);
+      if (empty) {
+        return { list, id: empty.id };
+      }
+      if (list.length > 0) {
+        return { list, id: list[0].id };
+      }
+      const created = await request("/api/sessions", { method: "POST" });
+      list = await request("/api/sessions");
+      return { list, id: created.id };
+    })().catch((error) => {
+      restoreTask = null;
+      throw error;
+    });
+  }
+  return restoreTask;
+}
 
 export default function App() {
   const [sessions, setSessions] = useState([]);
@@ -29,6 +59,7 @@ export default function App() {
 
   async function openSession(id) {
     const detail = await request(`/api/sessions/${id}`);
+    sessionStorage.setItem(SESSION_KEY, id);
     setSessionId(id);
     setMessages(detail.messages);
     setContact(EMPTY_CONTACT);
@@ -39,13 +70,32 @@ export default function App() {
   }
 
   async function startSession() {
+    if (messages.length === 0 && sessionId) {
+      return;
+    }
     const created = await request("/api/sessions", { method: "POST" });
     await refreshSessions();
     await openSession(created.id);
   }
 
   useEffect(() => {
-    startSession().catch((exc) => setChatError(exc.message));
+    let active = true;
+    restoreSession()
+      .then(async ({ list, id }) => {
+        if (!active) {
+          return;
+        }
+        setSessions(list);
+        await openSession(id);
+      })
+      .catch((exc) => {
+        if (active) {
+          setChatError(exc.message);
+        }
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   async function send(preset) {
