@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import Any
 
@@ -26,21 +27,20 @@ logger = logging.getLogger(__name__)
 # Лимит платформы — 1200 с на весь запуск. Обращения к модели
 # останавливаются раньше, чтобы submission.csv успел записаться.
 PLATFORM_LIMIT_SECONDS = 1200.0
-RUN_BUDGET_SECONDS = 1140.0
-# Один вопрос может пережить один полный таймаут и одну повторную попытку,
-# но не три ожидания по 90 с.
+RUN_BUDGET_SECONDS = 1050.0
+# Таймаут запроса — 60 с, повтор только один. Бюджет вопроса покрывает
+# обе попытки и паузу перед повтором, но не вторую повторную попытку.
 QUESTION_BUDGET_SECONDS = 200.0
 
 # 408 и 5xx часто проходят со второй попытки. 409, 400 и ошибки доступа
 # повторять бессмысленно: тот же запрос завершится так же.
 _RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
-_MAX_ATTEMPTS = 3
-# Таймаут стоит до 90 с. Третья такая попытка уже не помещается в запас
-# времени, а в журнале полезной была именно одна повторная попытка.
+# Одна повторная попытка: исходный запрос и ещё один. Третью не делаем.
+_MAX_ATTEMPTS = 2
 _TIMEOUT_ATTEMPTS = 2
 _BACKOFF_START = 0.5
 # Быстрые повторы 429 в журнале прогона заканчивались тем же отказом.
-# Паузы 5 и 15 с дают лимиту восстановиться и не съедают бюджет запуска.
+# Единственная повторная попытка ждёт 5 с, чтобы лимит успел восстановиться.
 _RATE_LIMIT_WAITS = (5.0, 15.0)
 _RETRY_AFTER_CAP = 20.0
 _MIN_ATTEMPT_SECONDS = 5.0
@@ -53,20 +53,23 @@ class LLMClient:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._client: httpx.Client | None = None
+        self._client_lock = threading.Lock()
         self._run_deadline: float | None = None
-        self._question_deadline: float | None = None
+        # Предел вопроса нельзя держать в общем поле: несколько вопросов
+        # идут в разных потоках и затирали бы чужой дедлайн.
+        self._question_local = threading.local()
 
     def set_run_deadline(self, deadline: float | None) -> None:
         """Монотонный предел всех обращений этого клиента. None снимает предел."""
         self._run_deadline = deadline
 
     def begin_question(self, budget_seconds: float) -> None:
-        """Ограничить следующий вопрос, не трогая общий предел запуска."""
-        self._question_deadline = time.monotonic() + max(0.0, budget_seconds)
+        """Ограничить вопрос текущего потока, не трогая общий предел запуска."""
+        self._question_local.deadline = time.monotonic() + max(0.0, budget_seconds)
 
     def end_question(self) -> None:
-        """Снять предел вопроса, чтобы следующий запрос начал свой отсчёт."""
-        self._question_deadline = None
+        """Снять предел вопроса в этом потоке, чтобы следующий начал свой отсчёт."""
+        self._question_local.deadline = None
 
     def close(self) -> None:
         if self._client is not None:
@@ -230,7 +233,7 @@ class LLMClient:
     def _remaining(self) -> float | None:
         marks = [
             mark
-            for mark in (self._run_deadline, self._question_deadline)
+            for mark in (self._run_deadline, getattr(self._question_local, "deadline", None))
             if mark is not None
         ]
         if not marks:
@@ -279,14 +282,18 @@ class LLMClient:
         )
 
     def _http(self) -> httpx.Client:
-        if self._client is None:
-            # Локальная Ollama живёт на 127.0.0.1. Системный прокси Windows
-            # отдаёт на этот адрес пустой 503, поэтому окружение прокси не читается.
-            self._client = httpx.Client(
-                timeout=self._settings.request_timeout_seconds,
-                trust_env=False,
-            )
-        return self._client
+        client = self._client
+        if client is not None:
+            return client
+        with self._client_lock:
+            if self._client is None:
+                # Локальная Ollama живёт на 127.0.0.1. Системный прокси Windows
+                # отдаёт на этот адрес пустой 503, поэтому окружение прокси не читается.
+                self._client = httpx.Client(
+                    timeout=self._settings.request_timeout_seconds,
+                    trust_env=False,
+                )
+            return self._client
 
 
 def _retry_after_seconds(response: httpx.Response) -> float | None:

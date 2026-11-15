@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -229,6 +230,7 @@ class QdrantVectorStore:
         self.collection = collection
         self._timeout = timeout_seconds
         self._client: httpx.Client | None = None
+        self._client_lock = threading.Lock()
         self._titles: dict[str, str] | None = None
 
     def close(self) -> None:
@@ -459,11 +461,15 @@ class QdrantVectorStore:
         return response.status_code, body
 
     def _http(self) -> httpx.Client:
-        if self._client is None:
-            # Системный прокси Windows не должен перехватывать локальный Qdrant:
-            # иначе вместо отказа соединения приходит пустой HTTP 503.
-            self._client = httpx.Client(timeout=self._timeout, trust_env=False)
-        return self._client
+        client = self._client
+        if client is not None:
+            return client
+        with self._client_lock:
+            if self._client is None:
+                # Системный прокси Windows не должен перехватывать локальный Qdrant:
+                # иначе вместо отказа соединения приходит пустой HTTP 503.
+                self._client = httpx.Client(timeout=self._timeout, trust_env=False)
+            return self._client
 
 
 def build_vector_store(settings: Settings) -> VectorStore:

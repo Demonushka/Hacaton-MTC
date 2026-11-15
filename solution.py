@@ -19,11 +19,17 @@ import logging
 import sys
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 from config import data_dir_was_set, get_settings
-from consultant import SEARCH_FAILED_ANSWER, Consultant
+from consultant import (
+    GENERATION_FAILED_ANSWER,
+    NOT_READY_ANSWER,
+    SEARCH_FAILED_ANSWER,
+    Consultant,
+)
 from llm_client import PLATFORM_LIMIT_SECONDS, RUN_BUDGET_SECONDS
 from documents import find_knowledge_base, input_directories
 from logging_config import configure_logging
@@ -83,6 +89,15 @@ def render_answer(text: str) -> str:
     return collapsed
 
 
+_STUB_ANSWERS = frozenset(
+    {
+        render_answer(SEARCH_FAILED_ANSWER),
+        render_answer(GENERATION_FAILED_ANSWER),
+        render_answer(NOT_READY_ANSWER),
+    }
+)
+
+
 def build_rows(
     questions: list[tuple[str, str]],
     answer_fn: Callable[[str], str],
@@ -91,17 +106,41 @@ def build_rows(
 
     Сбой одного вопроса не останавливает остальные. Повторяющийся id
     делает весь вход недействительным и не записывается частично.
+    Вопросы считаются параллельно, число потоков берётся из MAX_WORKERS.
     """
     seen: set[str] = set()
-    rows: list[tuple[str, str]] = []
-    for item_id, question in questions:
+    for item_id, _question in questions:
         if item_id in seen:
             raise ValueError("В questions.csv повторяются id")
         seen.add(item_id)
-        rows.append((item_id, _answer_one(item_id, question, answer_fn)))
-    if len(rows) != len(questions):
+
+    workers = _worker_count(len(questions))
+
+    def _run(item: tuple[str, str]) -> str:
+        item_id, question = item
+        return _answer_one(item_id, question, answer_fn)
+
+    if workers == 1:
+        answers = [_run(item) for item in questions]
+    else:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="question") as pool:
+            answers = list(pool.map(_run, questions))
+    if len(answers) != len(questions):
         raise ValueError("Число ответов не совпало с числом вопросов")
+    rows = [
+        (item_id, answer)
+        for (item_id, _question), answer in zip(questions, answers, strict=True)
+    ]
+    stubs = sum(1 for _item_id, answer in rows if answer in _STUB_ANSWERS)
+    logger.info("Вопросов с технической заглушкой: %s из %s", stubs, len(rows))
     return rows
+
+
+def _worker_count(question_count: int) -> int:
+    """Сколько вопросов считать одновременно. Один вопрос поток не занимает."""
+    if question_count <= 1:
+        return 1
+    return max(1, get_settings().max_workers)
 
 
 def _answer_one(item_id: str, question: str, answer_fn: Callable[[str], str]) -> str:
@@ -218,7 +257,7 @@ def main() -> None:
     questions_path = find_questions(settings.data_dir, strict=strict_data_dir)
     questions = read_questions(questions_path)
     logger.info(
-        "Режим %s, вопросов: %s, параллельность пока не используется (MAX_WORKERS=%s)",
+        "Режим %s, вопросов: %s, параллельных работников: %s",
         settings.mode.value,
         len(questions),
         settings.max_workers,

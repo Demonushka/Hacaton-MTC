@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -38,7 +39,14 @@ from dialog import latest_user_text, parse_question  # noqa: E402
 from dialog_history import DialogHistory  # noqa: E402
 from documents import find_knowledge_base, load_knowledge_documents  # noqa: E402
 from leads import LeadStore, build_manager_summary  # noqa: E402
-from llm_client import LLMClient, parse_embeddings, parse_message_content, parse_rerank_indices  # noqa: E402
+from llm_client import (  # noqa: E402
+    PLATFORM_LIMIT_SECONDS,
+    RUN_BUDGET_SECONDS,
+    LLMClient,
+    parse_embeddings,
+    parse_message_content,
+    parse_rerank_indices,
+)
 from errors import LLMError, VectorStoreError  # noqa: E402
 from retrieval import Retriever, RetrievedChunk  # noqa: E402
 from vector_store import LocalVectorStore  # noqa: E402
@@ -109,6 +117,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(settings.vector_store, "qdrant")
         self.assertEqual(settings.reranker_base_url, "")
         self.assertEqual(settings.reranker_model, "")
+        self.assertEqual(settings.max_workers, 4)
+        self.assertEqual(settings.request_timeout_seconds, 60.0)
 
     def test_generative_url_does_not_move_embeddings(self) -> None:
         with patch.dict(
@@ -250,6 +260,37 @@ class SubmissionContractTests(unittest.TestCase):
     def test_rows_keep_ids_and_collapse_newlines(self) -> None:
         rows = build_rows([("10", "вопрос")], lambda _: "строка\nвторая")
         self.assertEqual(rows, [("10", "строка вторая")])
+
+    def test_parallel_build_rows_keeps_input_order_and_counts_stubs(self) -> None:
+        questions = [(str(index), f"вопрос {index}") for index in range(6)]
+
+        def answer(question: str) -> str:
+            index = int(question.rsplit(" ", 1)[1])
+            if index == 1:
+                return SEARCH_FAILED_ANSWER
+            time.sleep(0.05 if index % 2 == 0 else 0.0)
+            return f"ответ {index}"
+
+        with patch.dict(os.environ, {"MAX_WORKERS": "4"}, clear=False):
+            get_settings.cache_clear()
+            try:
+                with self.assertLogs("solution", level="INFO") as captured:
+                    rows = build_rows(questions, answer)
+            finally:
+                get_settings.cache_clear()
+
+        self.assertEqual(
+            rows,
+            [
+                ("0", "ответ 0"),
+                ("1", SEARCH_FAILED_ANSWER),
+                ("2", "ответ 2"),
+                ("3", "ответ 3"),
+                ("4", "ответ 4"),
+                ("5", "ответ 5"),
+            ],
+        )
+        self.assertIn("Вопросов с технической заглушкой: 1 из 6", "\n".join(captured.output))
 
     def test_duplicate_ids_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -779,9 +820,9 @@ class GenerationTests(unittest.TestCase):
         with patch("llm_client.time.sleep") as slept:
             with self.assertRaises(LLMError) as server_failure:
                 client.rerank("вопрос", ["первый", "второй"], 2)
-        self.assertEqual(server_error.calls, 3)
-        self.assertEqual(slept.call_count, 2)
-        self.assertIn("HTTP 503", str(server_failure.exception))
+        self.assertEqual(server_error.calls, 2)
+        self.assertEqual(slept.call_count, 1)
+        self.assertIn("HTTP 500", str(server_failure.exception))
 
         rejected = _ScriptedHttp([_HttpResponse(400, {"error": "bad"})])
         client._client = rejected
@@ -831,7 +872,7 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(client._client.calls, 2)
         self.assertEqual(slept.call_args.args, (12.0,))
         journal = "\n".join(captured.output)
-        self.assertIn("Обращение /chat/completions, попытка 1 из 3", journal)
+        self.assertIn("Обращение /chat/completions, попытка 1 из 2", journal)
         self.assertIn("статус 429", journal)
         self.assertIn("Пауза 12.0 с перед повтором /chat/completions", journal)
         self.assertIn("статус 200", journal)
@@ -843,8 +884,8 @@ class GenerationTests(unittest.TestCase):
             with self.assertRaises(LLMError) as failure:
                 client.complete([{"role": "user", "content": "вопрос"}])
 
-        self.assertEqual(client._client.calls, 3)
-        self.assertEqual([call.args[0] for call in slept.call_args_list], [5.0, 15.0])
+        self.assertEqual(client._client.calls, 2)
+        self.assertEqual([call.args[0] for call in slept.call_args_list], [5.0])
         self.assertIn("HTTP 429", str(failure.exception))
 
     def test_timeout_is_retried_once_and_can_succeed(self) -> None:
@@ -879,15 +920,15 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(client._client.calls, 2)
         self.assertIn("Таймаут", str(failure.exception))
 
-    def test_fast_network_error_is_still_retried_three_times(self) -> None:
+    def test_fast_network_error_is_retried_once(self) -> None:
         client = LLMClient(_generation_settings(configured=True))
         client._client = _EffectHttp([httpx.ConnectError("refused")] * 3)
         with patch("llm_client.time.sleep") as slept:
             with self.assertRaises(LLMError):
                 client.complete([{"role": "user", "content": "вопрос"}])
 
-        self.assertEqual(client._client.calls, 3)
-        self.assertEqual(slept.call_count, 2)
+        self.assertEqual(client._client.calls, 2)
+        self.assertEqual(slept.call_count, 1)
 
     def test_conflict_and_auth_errors_are_not_retried(self) -> None:
         client = LLMClient(_generation_settings(configured=True))
@@ -944,15 +985,21 @@ class GenerationTests(unittest.TestCase):
         client._client = scripted
         consultant = Consultant(settings, retriever=_EmptyRetriever(), llm=client)
         questions = [("a", "один"), ("b", "два"), ("c", "три")]
-        with patch("llm_client.time.sleep"):
-            with self.assertLogs("solution", level="INFO") as captured:
-                rows = build_rows(questions, lambda question: consultant.answer(question).answer)
+        with patch.dict(os.environ, {"MAX_WORKERS": "1"}, clear=False):
+            get_settings.cache_clear()
+            try:
+                with patch("llm_client.time.sleep"):
+                    with self.assertLogs("solution", level="INFO") as captured:
+                        rows = build_rows(questions, lambda question: consultant.answer(question).answer)
+            finally:
+                get_settings.cache_clear()
         consultant.close()
 
         self.assertEqual([item_id for item_id, _ in rows], ["a", "b", "c"])
         self.assertTrue(all(answer == GENERATION_FAILED_ANSWER for _, answer in rows))
-        self.assertEqual(scripted.calls, 9)
+        self.assertEqual(scripted.calls, 6)
         journal = "\n".join(captured.output)
+        self.assertIn("Вопросов с технической заглушкой: 3 из 3", journal)
         self.assertIn("Вопрос id=a обработан за", journal)
         self.assertIn("Вопрос id=c обработан за", journal)
 
@@ -963,6 +1010,57 @@ class GenerationTests(unittest.TestCase):
                 written = list(csv.DictReader(handle))
         self.assertEqual([item["id"] for item in written], ["a", "b", "c"])
         self.assertTrue(all(item["answer"].strip() for item in written))
+
+    def test_run_budget_leaves_room_before_the_platform_limit(self) -> None:
+        self.assertLessEqual(RUN_BUDGET_SECONDS, 1050.0)
+        self.assertGreaterEqual(PLATFORM_LIMIT_SECONDS - RUN_BUDGET_SECONDS, 150.0)
+
+    def test_question_deadlines_stay_on_their_own_threads(self) -> None:
+        client = LLMClient(_generation_settings(configured=True, timeout=90.0))
+
+        class _Recorder:
+            def __init__(self) -> None:
+                self.timeouts: list[float | None] = []
+                self._lock = threading.Lock()
+
+            def post(
+                self,
+                url: str,
+                headers: dict | None = None,
+                json: dict | None = None,
+                timeout: float | None = None,
+            ):
+                del url, headers, json
+                with self._lock:
+                    self.timeouts.append(timeout)
+                return _HttpResponse(200, {"choices": [{"message": {"content": "ok"}}]})
+
+            def close(self) -> None:
+                return None
+
+        recorder = _Recorder()
+        client._client = recorder
+        started = threading.Barrier(2)
+
+        def call(budget: float) -> None:
+            client.begin_question(budget)
+            started.wait(timeout=2)
+            client.complete([{"role": "user", "content": "вопрос"}])
+            client.end_question()
+
+        threads = [
+            threading.Thread(target=call, args=(50.0,)),
+            threading.Thread(target=call, args=(8.0,)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=3)
+            self.assertFalse(thread.is_alive())
+
+        self.assertEqual(len(recorder.timeouts), 2)
+        self.assertTrue(any(timeout is not None and timeout < 12 for timeout in recorder.timeouts))
+        self.assertTrue(any(timeout is not None and timeout > 30 for timeout in recorder.timeouts))
 
 
 class _BoomEmbedder:
