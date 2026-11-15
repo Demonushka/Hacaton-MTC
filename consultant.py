@@ -112,6 +112,7 @@ class Consultant:
         except EnergytoolError as exc:
             logger.warning("Генерация ответа не выполнена: %s", _public_error(exc))
             return ConsultationResult(answer=GENERATION_FAILED_ANSWER, sources=sources)
+        answer = keep_one_clarifying_item(answer)
         return ConsultationResult(answer=hold_back_price_total(question, answer), sources=sources)
 
     def _begin_question_limit(self) -> None:
@@ -200,7 +201,17 @@ _RATE_PER_WATT = re.compile(
     r"руб\.?\w*\s*(?:/|за)\s*(?:ватт|вт)\b",
     re.IGNORECASE,
 )
-_POWER = re.compile(r"\d[\d\s\u00a0]*(?:квт|мвт)\b", re.IGNORECASE)
+_POWER = re.compile(
+    r"\d[\d\s\u00a0]*(?:[.,]\d+)?[\s\u00a0]*(?:киловатт\w*|мегаватт\w*|квт|мвт)\b",
+    re.IGNORECASE,
+)
+_POWER_VALUE = re.compile(
+    r"(\d[\d\s\u00a0]*(?:[.,]\d+)?)[\s\u00a0]*(киловатт\w*|мегаватт\w*|квт|мвт)\b",
+    re.IGNORECASE,
+)
+_MONEY = re.compile(r"млн|миллион|руб|\u20bd|₽", re.IGNORECASE)
+_CLARIFY = re.compile(r"уточн", re.IGNORECASE)
+_NUMBERED_ITEM = re.compile(r"^\s*\d+[\).]\s+")
 _FALSE_PRECISION = re.compile(
     r"точн\w+\s+(?:стоимост\w+|оценк\w+|сумм\w+|расч[её]т\w*|цифр\w+)"
     r"|итого\w+\s+(?:цифр\w+|стоимост\w+|сумм\w+)"
@@ -214,9 +225,14 @@ _PRICE_TOTAL = re.compile(
     r"|(?<!\d)(?:\d{1,3}(?:[\s\u00a0]\d{3})+|\d{4,})(?:[.,]\d+)?\s*руб",
     re.IGNORECASE,
 )
+_MONEY_ASK = r"(?:деньг\w*|бюджет\w*|во\s+сколько|обойд\w*)"
 _STATION_COST = re.compile(
-    r"(?:солнеч\w*|станц\w*).{0,180}(?:стоит\w*|стоим\w*|цен\w*|ориентир)"
-    r"|(?:стоит\w*|стоим\w*|ориентир\w*(?:\s+\w+){0,2}\s+цен\w*).{0,180}(?:солнеч\w*|станц\w*)",
+    r"(?:солнеч\w*|станц\w*).{0,180}(?:стоит\w*|стоим\w*|цен\w*|ориентир|"
+    + _MONEY_ASK
+    + r")"
+    r"|(?:стоит\w*|стоим\w*|ориентир\w*(?:\s+\w+){0,2}\s+цен\w*|"
+    + _MONEY_ASK
+    + r").{0,180}(?:солнеч\w*|станц\w*)",
     re.IGNORECASE | re.DOTALL,
 )
 _OFFTOPIC_BILLS = re.compile(
@@ -236,9 +252,41 @@ def asks_station_cost(question: str) -> bool:
     return _STATION_COST.search(question) is not None
 
 
+def _power_marks(text: str) -> set[tuple[float, str]]:
+    """Мощности из текста. Киловатт и мегаватт не смешиваются между собой."""
+    marks: set[tuple[float, str]] = set()
+    for match in _POWER_VALUE.finditer(text):
+        raw = match.group(1).replace(" ", "").replace("\u00a0", "").replace(",", ".")
+        try:
+            value = float(raw)
+        except ValueError:
+            continue
+        unit = match.group(2).lower()
+        kind = "mw" if unit.startswith(("м", "мег")) else "kw"
+        marks.add((value, kind))
+    return marks
+
+
+def _other_station_price(question: str, sentence: str) -> bool:
+    """Сумма для другой мощности не отвечает на вопрос о конкретной станции.
+
+    Диапазон из двух мощностей в одном предложении не трогается: это не цена чужого объекта.
+    Сумма без указанной мощности тоже остаётся на прежних правилах.
+    """
+    if not asks_station_cost(question):
+        return False
+    asked = _power_marks(question)
+    stated = _power_marks(sentence)
+    if len(asked) == 0 or len(stated) != 1 or _MONEY.search(sentence) is None:
+        return False
+    return stated.isdisjoint(asked)
+
+
 def _price_sentence_blocked(question: str, sentence: str) -> bool:
     """Сумма из ставки блокируется только вместе со ставкой. Ложная точность блокируется на любом вопросе о станции."""
     if asks_rate_times_power(question) and _PRICE_TOTAL.search(sentence):
+        return True
+    if _other_station_price(question, sentence):
         return True
     if asks_station_cost(question) and (
         _FALSE_PRECISION.search(sentence) or _OFFTOPIC_BILLS.search(sentence)
@@ -247,19 +295,44 @@ def _price_sentence_blocked(question: str, sentence: str) -> bool:
     return False
 
 
+def keep_one_clarifying_item(answer: str) -> str:
+    """Оставить первый пункт нумерованного списка, который идёт сразу за просьбой уточнить.
+
+    Нумерованный список причин или порогов без слова «уточните» не меняется.
+    """
+    lines = answer.splitlines()
+    clarify_at = next((index for index, line in enumerate(lines) if _CLARIFY.search(line)), None)
+    if clarify_at is None:
+        return answer
+    numbered = [
+        index
+        for index in range(clarify_at + 1, len(lines))
+        if _NUMBERED_ITEM.match(lines[index])
+    ]
+    if len(numbered) < 2 or numbered[0] - clarify_at > 2:
+        return answer
+    drop: set[int] = set()
+    previous = numbered[0]
+    for index in numbered[1:]:
+        if index - previous > 1:
+            break
+        drop.add(index)
+        previous = index
+    if not drop:
+        return answer
+    return "\n".join(line for index, line in enumerate(lines) if index not in drop).strip()
+
+
 def hold_back_price_total(question: str, answer: str) -> str:
     """Убрать посчитанную сумму и ложную точность до выдачи ответа.
 
     Ориентир из фрагмента остаётся. Отдельного запроса к модели нет.
     Вопросы не о стоимости станции не меняются.
     """
-    if not _price_sentence_blocked(question, answer):
+    pieces = [piece.strip() for piece in _SENTENCE_BREAK.split(answer) if piece.strip()]
+    if not any(_price_sentence_blocked(question, piece) for piece in pieces):
         return answer
-    kept = [
-        piece.strip()
-        for piece in _SENTENCE_BREAK.split(answer)
-        if piece.strip() and not _price_sentence_blocked(question, piece)
-    ]
+    kept = [piece for piece in pieces if not _price_sentence_blocked(question, piece)]
     cleaned = " ".join(kept).strip()
     if cleaned:
         logger.info("Из ответа убраны сумма или ложная точность по стоимости станции")

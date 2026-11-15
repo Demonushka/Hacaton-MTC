@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from consultant import Consultant, hold_back_price_total
+from consultant import Consultant, hold_back_price_total, keep_one_clarifying_item
 from prompts import SYSTEM_PROMPT
 from retrieval import (
     RetrievedChunk,
@@ -67,6 +67,8 @@ class PromptGuardTests(unittest.TestCase):
         self.assertIn("точный расчёт", SYSTEM_PROMPT)
         self.assertIn("индикативная ставка", SYSTEM_PROMPT)
         self.assertIn("счета за другие периоды", SYSTEM_PROMPT)
+        self.assertIn("нумерованным списком", SYSTEM_PROMPT)
+        self.assertIn("несколько причин одного явления", SYSTEM_PROMPT)
         self.assertIn("итоговая цифра", SYSTEM_PROMPT)
         self.assertIn("смета", SYSTEM_PROMPT)
         self.assertIn("около N млн", SYSTEM_PROMPT)
@@ -191,6 +193,28 @@ class PriceTotalGuardTests(unittest.TestCase):
         self.assertNotIn("точную оценку", kept.lower())
         self.assertNotIn("сопоставим", kept.lower())
 
+    def test_money_wording_drops_false_precision_and_another_stations_total(self) -> None:
+        question = "Подскажите, станция примерно на 100 киловатт, кровля плоская. По деньгам на что рассчитывать?"
+        answer = (
+            "Для станции мощностью 100 кВт можно использовать ориентир около 70 рублей за ватт. "
+            "Около 1 млн руб за станцию мощностью 15 кВт. "
+            "Итоговая стоимость зависит от обследования. "
+            "Точную сумму специалист подготовит после расчёта."
+        )
+
+        kept = hold_back_price_total(question, answer)
+
+        self.assertIn("70 рублей за ватт", kept)
+        self.assertNotIn("15 кВт", kept)
+        self.assertNotIn("1 млн", kept)
+        self.assertNotIn("итоговая стоимость", kept.lower())
+        self.assertNotIn("точную сумму", kept.lower())
+
+    def test_power_range_without_a_foreign_total_stays(self) -> None:
+        question = "Станция на 100 киловатт. По деньгам на что рассчитывать?"
+        answer = "Ориентир около 70 рублей за ватт. Типовой диапазон от 15 до 500 кВт."
+        self.assertEqual(hold_back_price_total(question, answer), answer)
+
     def test_fragment_estimate_stays_when_the_rate_is_not_multiplied(self) -> None:
         question = "Сколько стоит солнечная станция на 15 кВт?"
         answer = "Для станции 15 кВт во фрагменте указано около 1 млн руб. Это индикативная цена. Специалист подготовит оценку."
@@ -209,6 +233,36 @@ class PriceTotalGuardTests(unittest.TestCase):
             hold_back_price_total("Почему растёт счёт за электроэнергию?", bills),
             bills,
         )
+        causes = "\n".join(
+            (
+                "Счёт растёт по разным причинам:",
+                "1. Выросла цена за киловатт-час.",
+                "2. Выросло потребление.",
+                "3. Сместился профиль нагрузки.",
+            )
+        )
+        self.assertEqual(keep_one_clarifying_item(causes), causes)
+
+    def test_numbered_clarification_keeps_only_the_first_item(self) -> None:
+        answer = "\n".join(
+            (
+                "Объект подходит под солнечную генерацию.",
+                "Чтобы подготовить расчёт, уточните, пожалуйста:",
+                "1. Регион объекта.",
+                "2. Площадь кровли.",
+                "3. Присоединённую мощность.",
+                "4. Профиль потребления.",
+                "Если хотите, оставьте контакты.",
+            )
+        )
+
+        kept = keep_one_clarifying_item(answer)
+
+        self.assertIn("1. Регион объекта.", kept)
+        self.assertNotIn("2. Площадь", kept)
+        self.assertNotIn("3. Присоединённую", kept)
+        self.assertNotIn("4. Профиль", kept)
+        self.assertIn("Если хотите, оставьте контакты.", kept)
 
     def test_consultant_does_not_return_a_multiplied_total(self) -> None:
         llm = _CaptureLLM(PRICE_ANSWER)
@@ -219,6 +273,19 @@ class PriceTotalGuardTests(unittest.TestCase):
         self.assertEqual(llm.calls, 1)
         self.assertNotIn("7 млн", result.answer)
         self.assertIn("70 рублей за ватт", result.answer)
+
+    def test_consultant_keeps_a_single_clarifying_item(self) -> None:
+        llm = _CaptureLLM(
+            "Объект подходит.\nУточните, пожалуйста:\n1. Регион объекта.\n2. Площадь кровли.\n3. Присоединённую мощность."
+        )
+        consultant = Consultant(_settings(), retriever=_LossRetriever(), llm=llm)
+
+        result = consultant.answer("Склад под Москвой, хотим солнечные панели. Имеет смысл смотреть?")
+
+        self.assertEqual(llm.calls, 1)
+        self.assertIn("1. Регион объекта.", result.answer)
+        self.assertNotIn("2. Площадь кровли.", result.answer)
+        self.assertNotIn("3. Присоединённую мощность.", result.answer)
 
 
 class ConsultantSupplementTests(unittest.TestCase):
