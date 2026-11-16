@@ -218,11 +218,15 @@ _FALSE_PRECISION = re.compile(
     r"|(?<![\w])смет\w*(?![\w])",
     re.IGNORECASE,
 )
-_PRICE_TOTAL = re.compile(
-    _FALSE_PRECISION.pattern
-    + r"|предварительн\w+\s+оценк\w+"
+_CALCULATED_SUM = re.compile(
+    r"предварительн\w+\s+оценк\w+"
+    r"|не\s+итого\w+\s+цифр\w+"
     r"|млн|миллион"
     r"|(?<!\d)(?:\d{1,3}(?:[\s\u00a0]\d{3})+|\d{4,})(?:[.,]\d+)?\s*руб",
+    re.IGNORECASE,
+)
+_NEXT_STEP = re.compile(
+    r"специалист|подготовит\s+оценк|остав\w+\s+заявк|расч[её]т\s+бесплатн",
     re.IGNORECASE,
 )
 _MONEY_ASK = r"(?:деньг\w*|бюджет\w*|во\s+сколько|обойд\w*)"
@@ -282,17 +286,45 @@ def _other_station_price(question: str, sentence: str) -> bool:
     return stated.isdisjoint(asked)
 
 
-def _price_sentence_blocked(question: str, sentence: str) -> bool:
-    """Сумма из ставки блокируется только вместе со ставкой. Ложная точность блокируется на любом вопросе о станции."""
-    if asks_rate_times_power(question) and _PRICE_TOTAL.search(sentence):
-        return True
+def _drop_price_sentence(question: str, sentence: str) -> bool:
+    """Чужая сумма, счета не по теме и произведение ставки убираются целиком.
+
+    Ярлык «точная сумма» в предложении, где специалист готовит оценку, не повод
+    выбрасывать следующий шаг.
+    """
     if _other_station_price(question, sentence):
         return True
-    if asks_station_cost(question) and (
-        _FALSE_PRECISION.search(sentence) or _OFFTOPIC_BILLS.search(sentence)
-    ):
+    if asks_station_cost(question) and _OFFTOPIC_BILLS.search(sentence):
         return True
-    return False
+    if asks_rate_times_power(question) and _CALCULATED_SUM.search(sentence):
+        return True
+    if not asks_station_cost(question) or _FALSE_PRECISION.search(sentence) is None:
+        return False
+    return _NEXT_STEP.search(sentence) is None
+
+
+def _strip_false_precision(sentence: str) -> str:
+    """Оставить следующий шаг, убрав только запрещённый ярлык суммы."""
+    softened = _FALSE_PRECISION.sub("оценку", sentence)
+    softened = re.sub(
+        r"^[Оо]ценку\s+(специалист\w*\s+подготовит)",
+        r"\1 оценку",
+        softened,
+        count=1,
+    )
+    softened = re.sub(r"\s{2,}", " ", softened).strip(" ,;")
+    if not softened:
+        return ""
+    return softened[0].upper() + softened[1:]
+
+
+def _price_sentence_blocked(question: str, sentence: str) -> bool:
+    """Совместимость со старыми проверками: предложение требует правки цены."""
+    return _drop_price_sentence(question, sentence) or (
+        asks_station_cost(question)
+        and _FALSE_PRECISION.search(sentence) is not None
+        and _NEXT_STEP.search(sentence) is not None
+    )
 
 
 def keep_one_clarifying_item(answer: str) -> str:
@@ -332,7 +364,20 @@ def hold_back_price_total(question: str, answer: str) -> str:
     pieces = [piece.strip() for piece in _SENTENCE_BREAK.split(answer) if piece.strip()]
     if not any(_price_sentence_blocked(question, piece) for piece in pieces):
         return answer
-    kept = [piece for piece in pieces if not _price_sentence_blocked(question, piece)]
+    kept: list[str] = []
+    for piece in pieces:
+        if _drop_price_sentence(question, piece):
+            continue
+        if (
+            asks_station_cost(question)
+            and _FALSE_PRECISION.search(piece) is not None
+            and _NEXT_STEP.search(piece) is not None
+        ):
+            softened = _strip_false_precision(piece)
+            if softened:
+                kept.append(softened)
+            continue
+        kept.append(piece)
     cleaned = " ".join(kept).strip()
     if cleaned:
         logger.info("Из ответа убраны сумма или ложная точность по стоимости станции")
